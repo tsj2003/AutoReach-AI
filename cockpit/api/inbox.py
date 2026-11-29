@@ -42,22 +42,15 @@ def _reply_to_dict(r, prospect=None):
     cls_lower = (r.classification or "").lower()
     if cls_lower in ("interested", "positive", "meeting_request", "hot"):
         interested = True
-        interested_reasoning = "Prospect expressed direct buying or meeting interest in their reply."
     elif cls_lower in ("not_interested", "unsubscribe", "negative", "out_of_office"):
         interested = False
-        interested_reasoning = f"Classified as '{cls_lower}' — low immediate conversion intent."
     else:
         interested = None
-        interested_reasoning = "Neutral or clarifying question — requires follow-up."
 
-    research = dict(getattr(prospect, "research", None) or {}) if prospect else {}
-    channel = research.get("last_channel") or ("linkedin" if "linkedin" in (r.snippet or "").lower() else "email")
-    ai_draft = r.suggested_reply or (
-        f"Hi {(prospect.full_name or 'there').split()[0]}, thanks for the note! "
-        "Happy to share more context — would Thursday at 2pm work for a quick 15-min chat?"
-        if prospect
-        else "Thanks for getting back to me! Would Thursday work for a quick 15-minute chat?"
-    )
+    # Phase one is email. Do not invent a channel, a classifier sentence, or a
+    # meeting time when the stored reply has none.
+    channel = "email"
+    ai_draft = (r.suggested_reply or "").strip()
     parts = _split_into_bubbles(ai_draft)
 
     raw = dict(getattr(prospect, "raw", None) or {}) if prospect else {}
@@ -73,8 +66,8 @@ def _reply_to_dict(r, prospect=None):
         "snippet": r.snippet,
         "classification": r.classification,
         "interested": interested,
-        "interested_reasoning": interested_reasoning,
-        "suggested_reply": r.suggested_reply,
+        "interested_reasoning": None,
+        "suggested_reply": r.suggested_reply or "",
         "ai_generated_reply": ai_draft,
         "parts": parts,
         "status": r.status,
@@ -162,12 +155,14 @@ def send_custom_reply(
     from engine.services.reply_sender import ReplySender
 
     sender = ReplySender(store=store, events=events, ledger=ledger)
-    sent_via_mailbox = sender.send(reply, body_text, tenant_id=current_user.tenant_id)
-    ops.mark_reply_sent(reply_id)
+    if not sender.send(reply, body_text, tenant_id=current_user.tenant_id):
+        raise HTTPException(502, "Failed to send reply via mailbox — check mailbox connection")
+    if not ops.mark_reply_sent(reply_id):
+        raise HTTPException(400, "Cannot mark this reply as sent")
     return {
         "ok": True,
         "sent": True,
-        "via_mailbox": sent_via_mailbox,
+        "via_mailbox": True,
         "parts": _split_into_bubbles(body_text),
     }
 

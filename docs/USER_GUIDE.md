@@ -67,9 +67,7 @@ card required. A banner at the top of the dashboard shows how many days are left
 ### Log in
 - Go to **/login**, enter email + password, click **Sign in**.
 - Or use **Continue with Google**.
-- **Demo account:** on the login page, click **✨ Use demo account** to auto-fill
-  a pre-loaded demo (campaigns, leads, and replies already populated) so you can
-  explore without setting anything up.
+- There is no demo account on the login page. A new workspace starts empty.
 
 ### What happens when the trial ends
 If you do not pick a paid plan within 7 days, your account drops to **Free**
@@ -313,9 +311,8 @@ Pills are color-coded throughout the app:
 ## 12. Tips & FAQ
 
 **I logged in but the dashboard is empty.**
-You're on a fresh account. Use the onboarding wizard to create a starter
-campaign, or click **✨ Use demo account** on the login page to explore
-pre-loaded data.
+You're on a fresh account. Use the onboarding wizard or Campaigns to create
+a real campaign. The inbox stays empty until someone replies.
 
 **Where do I see replies?**
 Open a campaign → **Inbox**. Tracked replies are in **Primary**; forwards and

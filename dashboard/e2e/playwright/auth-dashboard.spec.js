@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("login deep link clears stale tokens and signs into the demo cockpit", async ({ page }) => {
+test("login page clears stale tokens and does not offer a fabricated demo account", async ({ page }) => {
   await page.goto("/app/login");
   await page.evaluate(() => {
     localStorage.setItem("autoreach_access_token", "stale-token");
@@ -11,16 +11,10 @@ test("login deep link clears stale tokens and signs into the demo cockpit", asyn
 
   await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
   await expect(page.getByText("Session expired")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Use demo account" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByPlaceholder("you@company.com")).toBeVisible();
   await expect.poll(() => page.evaluate(() => localStorage.getItem("autoreach_access_token"))).toBeNull();
-
-  await page.getByRole("button", { name: "Use demo account" }).click();
-  await page.getByRole("button", { name: "Sign in" }).click();
-
-  await expect(page).toHaveURL(/\/app\/?$/);
-  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
-  await expect(page.getByText("SaaS Founders Q3")).toBeVisible();
-  await expect(page.getByText("Agency Outreach")).toBeVisible();
-  await expect.poll(() => page.evaluate(() => Boolean(localStorage.getItem("autoreach_access_token")))).toBe(true);
 });
 
 test("protected dashboard redirects anonymous visitors to landing", async ({ page }) => {

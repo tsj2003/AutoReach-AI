@@ -191,6 +191,9 @@ export default function Dashboard() {
           </div>
         ))}
       </div>
+      <p className="muted small">
+        Email send cost in this ledger is a flat 1¢ per successful send, not measured mailbox spend. Margin includes that placeholder. Revenue is shown only when an outcome was recorded.
+      </p>
 
       <h2>Active Campaigns</h2>
       <table className="data">

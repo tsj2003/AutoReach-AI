@@ -602,6 +602,9 @@ export default function CampaignDetail() {
         <div className="stat-card"><div className="stat-value">{money(c.pnl?.cost_cents)}</div><div className="stat-label">Cost</div></div>
         <div className="stat-card"><div className="stat-value">{money(c.pnl?.margin_cents)}</div><div className="stat-label">Margin</div></div>
       </div>
+      <p className="muted small">
+        Email send cost is a flat 1¢ per successful send, not measured mailbox spend. Margin includes that placeholder.
+      </p>
 
       <h2>Unit Economics</h2>
       {roiErr && <div className="notice">Trace-backed ROI is unavailable: {roiErr}</div>}

@@ -109,13 +109,15 @@ export default function Inbox() {
     setSentBanner("");
     try {
       await api.post(`/api/inbox/${replyId}/${action}`, {});
-      setSentBanner(`Executed '${action}' on thread ${replyId}.`);
+      const done = {
+        approve: "Reply sent.",
+        "regenerate-draft": "Draft regenerated from this reply.",
+        discard: "Reply discarded.",
+      };
+      setSentBanner(done[action] || "Action completed.");
       loadPrimary();
-    } catch (_) {
-      setReplies((prev) =>
-        prev.map((r) => (r.id === replyId ? { ...r, status: action === "approve" ? "sent" : action } : r))
-      );
-      setSentBanner(`1-click AI reply dispatched (${action}).`);
+    } catch (e) {
+      setErr(e.message || `Could not complete ${action}. Nothing was marked sent.`);
     }
   }
 
@@ -203,20 +205,21 @@ function PrimaryFolder({ campaignId, loading, loadError, replies, act, calendarS
           r.interested !== undefined
             ? r.interested
             : (r.classification || "").toLowerCase() === "interested";
-        const reasoning =
-          r.interested_reasoning ||
-          "AI Classifier: Prospect expressed active buying interest and requested scheduling/integration details.";
-        const aiDraft =
-          r.ai_generated_reply ||
-          r.suggested_reply ||
-          "Thanks for reaching out! Happy to walk through how Attainly automates this — does Thursday at 2pm ET work?";
+        const reasoning = (r.interested_reasoning || "").trim();
+        const aiDraft = (r.ai_generated_reply || r.suggested_reply || "").trim();
+        const storedBubbles = Array.isArray(r.bubbles) ? r.bubbles.filter((b) => (b?.text || "").trim()) : [];
+        const snippetParts = (r.snippet || "")
+          .split(/(?<=[.?!])\s+/)
+          .map((part) => part.trim())
+          .filter(Boolean);
         const bubbles =
-          Array.isArray(r.bubbles) && r.bubbles.length > 0
-            ? r.bubbles
-            : (r.snippet || "")
-                .split(/(?<=[.?!])\s+/)
-                .filter(Boolean)
-                .map((part) => ({ sender: "prospect", text: part, time: "Just now" }));
+          storedBubbles.length > 0
+            ? storedBubbles
+            : snippetParts.map((part) => ({
+                sender: "prospect",
+                text: part,
+                time: r.received_at || "time not recorded",
+              }));
 
         return (
           <div className="card reply" key={r.id} style={{ position: "relative", padding: 20 }}>
@@ -256,21 +259,20 @@ function PrimaryFolder({ campaignId, loading, loadError, replies, act, calendarS
               </span>
             </div>
 
-            {/* AI interested_reasoning banner */}
             <div
               style={{
                 marginTop: 10,
                 padding: "8px 12px",
                 background: "#FAFAFA",
-                borderLeft: "3px solid #169B52",
+                borderLeft: `3px solid ${reasoning ? "#169B52" : "#C4C4C4"}`,
                 fontSize: 12,
                 color: "#333",
               }}
             >
-              <strong style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, color: "#169B52" }}>
-                interested_reasoning:{" "}
+              <strong style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, color: reasoning ? "#169B52" : "#666" }}>
+                Classifier reason:{" "}
               </strong>
-              {reasoning}
+              {reasoning || "No classifier reason stored for this reply."}
             </div>
 
             {/* Multi-Bubble LinkedIn / Email Chat View */}
@@ -288,6 +290,9 @@ function PrimaryFolder({ campaignId, loading, loadError, replies, act, calendarS
               <div style={{ fontFamily: "var(--gb-font-mono)", fontSize: 10, color: "#777" }}>
                 {channel === "LinkedIn" ? "MULTI-BUBBLE LINKEDIN CONVERSATION VIEW" : "THREAD MESSAGE HISTORY"}
               </div>
+              {bubbles.length === 0 && (
+                <div style={{ fontSize: 12.5, color: "#555" }}>No message text stored for this reply.</div>
+              )}
               {bubbles.map((b, bIdx) => {
                 const isAgent = b.sender === "agent";
                 return (
@@ -321,32 +326,35 @@ function PrimaryFolder({ campaignId, loading, loadError, replies, act, calendarS
               })}
             </div>
 
-            {/* Pre-written 1-click ai_generated_reply */}
             <div
               className="suggested"
               style={{
                 marginTop: 12,
                 padding: 12,
-                background: "#FFFBF9",
-                border: "1px solid rgba(250,101,30,0.3)",
+                background: aiDraft ? "#FFFBF9" : "#FAFAFA",
+                border: "1px solid rgba(0,0,0,0.08)",
               }}
             >
-              <div style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, fontWeight: 700, color: "#D86B23" }}>
-                ✦ 1-CLICK AI_GENERATED_REPLY (PRE-WRITTEN BY CLAUDE):
+              <div style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, fontWeight: 700, color: "#555" }}>
+                Suggested reply
               </div>
-              <p style={{ margin: "6px 0 0", fontSize: 13 }}>{aiDraft}</p>
+              <p style={{ margin: "6px 0 0", fontSize: 13 }}>
+                {aiDraft || "No draft yet. Regenerate to write one from this reply, or leave it blank."}
+              </p>
             </div>
 
             <div className="actions" style={{ marginTop: 12, display: "flex", gap: 8 }}>
               <button
                 className="gb-dark-btn"
+                disabled={!aiDraft}
+                title={aiDraft ? "Send the stored draft" : "No draft to send"}
                 onClick={() => act(r.id, "approve")}
               >
                 <CornerBrackets variant="all" size={5} color="#FA651E" offset={-1} />
-                ⚡ Send 1-Click AI Reply
+                Send draft
               </button>
               <button className="btn small" onClick={() => act(r.id, "regenerate-draft")}>
-                Regenerate AI Draft
+                Regenerate draft
               </button>
               {isInterested && !r.gcal_event_id && (
                 calendarStatus?.connected ? (

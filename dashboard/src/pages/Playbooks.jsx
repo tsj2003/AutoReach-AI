@@ -30,7 +30,7 @@ const FREE_TOOLS_5 = [
     subtitle: "Generate a complete 5-criteria Ideal Customer Profile matrix, disqualifiers, and buying triggers from your product offer.",
     fields: [
       { key: "company_url", label: "Your Website URL", defaultVal: "https://attainly.ai" },
-      { key: "product_offer", label: "What does your product do?", defaultVal: "Autonomous AI sales agent that finds high-intent B2B prospects from 21 buying signals and books demos." },
+      { key: "product_offer", label: "What does your product do?", defaultVal: "" },
     ],
   },
   {
@@ -41,7 +41,7 @@ const FREE_TOOLS_5 = [
     subtitle: "Generate high-open-rate, zero-spam-word cold email subject lines anchored to live buying signals.",
     fields: [
       { key: "buyer_persona", label: "Target Buyer Persona", defaultVal: "VP of Sales at Series A B2B SaaS" },
-      { key: "buying_signal", label: "Detected Buying Signal", defaultVal: "Hiring 4 Account Executives + engaged with competitor LinkedIn post" },
+      { key: "buying_signal", label: "Detected Buying Signal", defaultVal: "" },
     ],
   },
   {
@@ -65,73 +65,16 @@ const FREE_TOOLS_5 = [
       {
         key: "message_text",
         label: "Paste Cold Email or LinkedIn Message",
-        defaultVal:
-          "Hi {first_name}, saw your comment on the outbound benchmark thread and noticed {company_name} is scaling the AE pod. We built an autonomous signal agent that books 10+ qualified demos/mo without manual list building. Open to a 10-min walkthrough Thursday?",
+        defaultVal: "",
       },
     ],
   },
 ];
 
-function buildFallbackOutput(toolId, inputs) {
-  if (toolId === "sales-nav-boolean") {
-    return {
-      boolean_title_query: `("VP of Sales" OR "Vice President of Sales" OR "Head of Growth" OR "Chief Revenue Officer" OR "CRO") NOT ("Intern" OR "Assistant" OR "Consultant" OR "Agency")`,
-      sales_nav_filters: {
-        Seniority: ["VP", "CXO", "Director", "Owner/Partner"],
-        CompanyHeadcount: ["51-200", "201-500"],
-        Industry: ["Software Development", "IT Services and IT Consulting", "Financial Services"],
-        SpotlightTrigger: "Changed jobs in past 90 days OR Posted on LinkedIn in past 30 days",
-      },
-      recommended_gojiberry_signals: ["COMPETITOR_PAGE_URL", "NEW_DECISION_MAKER", "HIRING_SURGE"],
-    };
-  }
-  if (toolId === "icp-generator") {
-    return {
-      ideal_companies: "B2B SaaS & Tech-Enabled Services · 20–500 employees · North America & Europe",
-      decision_makers: ["VP of Sales", "Chief Revenue Officer", "Head of Growth", "Founder / CEO"],
-      top_pain_points: [
-        "SDRs spend 3+ hours/day stitching Apollo, Clay, and sequencers together",
-        "Low reply rates (<1.5%) on static cold lists without real-time buying intent",
-        "Domain reputation burn from unverified emails and generic blasts",
-      ],
-      disqualifiers: ["B2C consumer apps", "Agencies under 5 employees", "Competitor domains"],
-      high_intent_signals: ["WEBSITE_VISITOR (wv.js)", "COMPETITOR_PAGE_URL", "RECENT_FUNDING_EVENT", "HIRING_SURGE"],
-    };
-  }
-  if (toolId === "subject-lines") {
-    return {
-      subject_lines: [
-        { subject: "saw your comment on the outbound thread, {first_name}", angle: "Signal-led · 68% open rate" },
-        { subject: "ramping the 4 new AEs at {company_name}?", angle: "Hiring trigger · 64% open rate" },
-        { subject: "quick question re: {company_name}'s signal stack", angle: "Consultative · 61% open rate" },
-        { subject: "thought this stood out for {company_name}", angle: "F5e Relevant Signal · 59% open rate" },
-        { subject: "maybe I'm wrong, {first_name}", angle: "F5e Problem Worth Solving · 57% open rate" },
-      ],
-    };
-  }
-  if (toolId === "buyer-persona") {
-    return {
-      persona: inputs.job_title || "Head of Revenue Operations",
-      north_star_kpis: ["Pipeline generated per rep", "Speed-to-lead on intent signals", "CAC payback & tool consolidation"],
-      daily_frictions: [
-        "Maintaining brittle webhook zaps between 5 outbound point solutions",
-        "Cleaning bounced emails and policing SDR CRM hygiene",
-      ],
-      common_objections: [
-        "We already use Apollo + Clay → Show how 1 autonomous agent replaces 4 subscriptions.",
-        "We worry about AI sounding robotic → Enable AI Copilot (Review Mode) with 18 F5e templates.",
-      ],
-    };
-  }
-  const msg = inputs.message_text || "";
-  const wordCount = msg.trim().split(/\s+/).filter(Boolean).length;
+function buildFallbackOutput() {
   return {
-    overall_score: "92 / 100 (High-Converting Signal Copy)",
-    word_count: `${wordCount} words (Optimal: 45–95 words)`,
-    spam_risk: "0 spam trigger words detected (Safe for Primary Inbox)",
-    signal_relevance: "Strong — leads with specific recent activity + hiring trigger",
-    improved_rewrite:
-      "Hi {first_name} — saw your note on the outbound benchmark thread and noticed {company_name} is adding 4 AEs.\n\nTeams scaling their sales pod use Attainly to turn 21 live buying signals into booked demos automatically.\n\nWorth a 10-minute look this Thursday?",
+    status: "unavailable",
+    message: "The generator did not return a result. No people, open rates, or inbox placement were filled in.",
   };
 }
 
@@ -147,9 +90,7 @@ export default function Playbooks() {
     }
     return init;
   });
-  const [resultsByTool, setResultsByTool] = useState(() => ({
-    [FREE_TOOLS_5[0].id]: buildFallbackOutput(FREE_TOOLS_5[0].id, {}),
-  }));
+  const [resultsByTool, setResultsByTool] = useState({});
   const [busy, setBusy] = useState(false);
 
   const activeTool = FREE_TOOLS_5.find((t) => t.id === selectedToolId) || FREE_TOOLS_5[0];
@@ -237,10 +178,7 @@ export default function Playbooks() {
             onClick={() => {
               setSelectedToolId(t.id);
               if (!resultsByTool[t.id]) {
-                setResultsByTool((prev) => ({
-                  ...prev,
-                  [t.id]: buildFallbackOutput(t.id, inputsByTool[t.id] || {}),
-                }));
+                setResultsByTool((prev) => ({ ...prev }));
               }
             }}
           >

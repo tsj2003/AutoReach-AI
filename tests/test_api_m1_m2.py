@@ -402,6 +402,10 @@ def test_inbox_list_and_discard(auth_client):
     replies = r.json()
     assert len(replies) == 1
     assert replies[0]["classification"] == "objection"
+    assert replies[0]["ai_generated_reply"] == ""
+    assert not replies[0]["interested_reasoning"]
+    assert "Thursday" not in str(replies[0])
+    assert replies[0]["channel"] == "email"
 
     r = client.post(f"/api/inbox/{reply.id}/discard", headers=h)
     assert r.status_code == 200

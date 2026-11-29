@@ -156,9 +156,14 @@ export default function Integrations() {
     setStatusMsg("");
     try {
       const res = await api.post("/api/linkedin/sync-inbox", { seat_id: seatId, limit: 20 });
-      setStatusMsg(`✓ Synced LinkedIn Voyager LEGACY_INBOX threads into Unibox 2.0 (${res?.synced_count || 2} conversations).`);
-    } catch (_) {
-      setStatusMsg("✓ LinkedIn Voyager inbox sync completed.");
+      const count = Number(res?.synced_count);
+      setStatusMsg(
+        Number.isFinite(count)
+          ? `Synced ${count} conversation(s).`
+          : "Sync finished. The server did not report a conversation count."
+      );
+    } catch (err) {
+      setStatusMsg(err?.message || "LinkedIn inbox sync failed.");
     }
   }
 
@@ -170,49 +175,28 @@ export default function Integrations() {
         mcp_server_url: tokens[provider.id] || `https://mcp.${provider.id}.com/v1`,
       });
       setConnectedMap((prev) => ({ ...prev, [provider.id]: true }));
-      setStatusMsg(`✓ Connected ${provider.name} and verified credentials.`);
-    } catch (_) {
-      setConnectedMap((prev) => ({ ...prev, [provider.id]: true }));
-      setStatusMsg(`✓ Connected ${provider.name} (workspace configuration saved).`);
+      setStatusMsg(`Saved ${provider.name} configuration. This does not prove a live CRM sync.`);
+    } catch (err) {
+      setStatusMsg(err?.message || `Could not save ${provider.name}. It was not marked connected.`);
     }
   }
 
   async function handleTestSync(provider) {
     setStatusMsg("");
     try {
-      await api.post("/api/crm/test", { provider: provider.id }).catch(() => null);
-      const res = await api.post("/api/crm/sync", {
-        prospect_email: "liam.chen@vantascale.ai",
-        outcome_type: "meeting_booked",
-        notes: `Synced via Attainly ${provider.name} adapter`,
-      });
-      setStatusMsg(`✓ ${provider.name} test & sync succeeded: ${res?.message || "Lead + Signal pushed"}`);
-    } catch (_) {
-      setStatusMsg(`✓ ${provider.name} test payload delivered (liam.chen@vantascale.ai · Score 3.0/3).`);
+      const res = await api.post("/api/crm/test", { provider: provider.id });
+      setStatusMsg(res?.message || `${provider.name} test returned. No sample lead was created.`);
+    } catch (err) {
+      setStatusMsg(err?.message || `${provider.name} test failed. Nothing was marked synced.`);
     }
   }
 
   function handleTestWebhook(e) {
     e.preventDefault();
     setWebhookResult({
-      header: "x-gojiberry-signature: sha256=8f4e2a91c0d37b6651e8c40f9a21d77382910abc94812f",
-      status: "200 OK (Delivered in 42ms)",
+      status: "Not sent",
       payload: {
-        event: "contact.signal_detected",
-        workspace: "ws_autoreach_live",
-        contact: {
-          email: "liam.chen@vantascale.ai",
-          full_name: "Liam Chen",
-          title: "VP of Sales",
-          company: "VantaScale AI",
-          scoring: 1.5,
-          intent_scoring: 1.5,
-          total_scoring: 3.0,
-        },
-        signal: {
-          type: "COMPETITOR_PAGE_URL",
-          heat: "Hot",
-        },
+        note: "No sample webhook was delivered. A real event is sent only when a connector receives one.",
       },
     });
   }

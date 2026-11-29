@@ -39,12 +39,6 @@ export default function Login() {
     }
   }
 
-  function fillDemo() {
-    setEmail("demo@autoreach.ai");
-    setPassword("DemoPass123!");
-    setErr("");
-  }
-
   return (
     <div className="auth">
       <div className="auth-blob auth-blob-1" aria-hidden />
@@ -111,10 +105,6 @@ export default function Login() {
             {busy ? "Signing in…" : "Sign in"}
           </button>
         </form>
-
-        <button className="auth-demo" onClick={fillDemo} type="button">
-          Use demo account
-        </button>
 
         <SocialAuth onError={setErr} />
 

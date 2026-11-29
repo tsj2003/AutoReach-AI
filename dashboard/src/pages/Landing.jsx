@@ -15,25 +15,25 @@ import {
 } from "../components/gojiberry/index.js";
 
 const ECOSYSTEM_SOURCES = [
-  { name: "LinkedIn Signals", color: "#0A66C2", icon: "in" },
-  { name: "Website Visitors (RDAP)", color: "#FA651E", icon: "◎" },
-  { name: "Greenhouse / Lever ATS", color: "#059669", icon: "⌘" },
-  { name: "GitHub & HackerNews", color: "#141414", icon: "⌘" },
-  { name: "Google Workspace", color: "#D86B23", icon: "✉️" },
-  { name: "HubSpot & Pipedrive CRM", color: "#FF7A59", icon: "⇄" },
-  { name: "Tech stack fingerprints", color: "#1D4ED8", icon: "⚡" },
-  { name: "SMTP & DNS Verification", color: "#169B52", icon: "✓" },
+  { name: "Gmail send", color: "#D86B23", icon: "✉️" },
+  { name: "Human approval", color: "#141414", icon: "✓" },
+  { name: "Your signal matrix", color: "#FA651E", icon: "◎" },
+  { name: "Reply classification", color: "#059669", icon: "↩" },
+  { name: "Mailbox health routing", color: "#169B52", icon: "♥" },
+  { name: "Website intake", color: "#1D4ED8", icon: "⌘" },
+  { name: "Cost ledger", color: "#141414", icon: "$" },
+  { name: "Calendar when connected", color: "#0A66C2", icon: "▦" },
 ];
 
 const BENTO_CARDS = [
   {
-    tag: "LEARNING",
-    title: "It gets better every week.",
-    desc: "Compounds reply data across signals, hooks, and industries to improve conversion rates.",
+    tag: "LEDGER",
+    title: "Cost and outcomes stay in one ledger.",
+    desc: "Recorded sends, replies, and meetings are what the numbers are. Email send cost is a flat 1¢ placeholder, not measured mailbox spend.",
     watermark: "brain",
     pills: [
-      { label: "Intent signals", variant: "peach" },
-      { label: "Lookalike", variant: "yellow" },
+      { label: "Recorded cost", variant: "peach" },
+      { label: "Recorded outcomes", variant: "yellow" },
     ],
   },
   {
@@ -48,22 +48,22 @@ const BENTO_CARDS = [
   },
   {
     tag: "REPLIES",
-    title: "Every reply, pre-written and ready",
-    desc: "Unified inbox classifies buying intent and drafts context-aware responses with your calendar.",
+    title: "Replies are classified when they arrive",
+    desc: "A draft is shown only when one was generated. There is no filler meeting time and no invented reply.",
     watermark: "chat",
     pills: [
-      { label: "Auto follow-ups", variant: "peach" },
-      { label: "AI copywriting", variant: "mint" },
+      { label: "Human send", variant: "peach" },
+      { label: "Classification", variant: "mint" },
     ],
   },
   {
     tag: "LEAD GENERATION",
-    title: "Finds & prioritizes your best prospects",
-    desc: "Tenant signal matrix gates which intent triggers become prospects, then drafts email grounded in those triggers.",
+    title: "Prospects only from allowed, stored signals",
+    desc: "The signal matrix gates which stored intent can become a prospect, then an email draft you can edit.",
     watermark: "users",
     pills: [
-      { label: "Lead scoring", variant: "yellow" },
-      { label: "ICP filtering", variant: "peach" },
+      { label: "Signal matrix", variant: "yellow" },
+      { label: "Your contacts", variant: "peach" },
     ],
   },
   {
@@ -80,32 +80,32 @@ const BENTO_CARDS = [
 
 const SIGNAL_PLAYBOOKS = [
   {
-    tag: "[ SIGNAL PLAYBOOK 01 ]",
-    title: "Website Visitor De-Anonymization",
-    badge: "wv.js + RDAP",
+    tag: "[ WHAT IS LIVE ]",
+    title: "Email you approve",
+    badge: "Phase one",
     color: "#FA651E",
-    desc: "When a target account visits /pricing or clicks an outbound link, Attainly resolves the company and triggers a warm contextual touch within minutes.",
+    desc: "Drafts stay in the campaign until you approve them. A healthy mailbox sends the email. LinkedIn is off.",
   },
   {
-    tag: "[ SIGNAL PLAYBOOK 02 ]",
-    title: "Hiring Surge & New Executive Triggers",
-    badge: "ATS + Role Shifts",
+    tag: "[ WHAT IS LIVE ]",
+    title: "A signal matrix you define",
+    badge: "Fails closed",
     color: "#141414",
-    desc: "Detects companies actively hiring SDRs, RevOps, or new VPs across Greenhouse, Lever, and Ashby before job boards go stale.",
+    desc: "You choose which intent types are allowed. An empty matrix creates no prospects. Attainly does not watch LinkedIn or invent buyers.",
   },
   {
-    tag: "[ SIGNAL PLAYBOOK 03 ]",
-    title: "Competitor Post Engagers",
-    badge: "Social Intent",
+    tag: "[ WHAT IS LIVE ]",
+    title: "Replies you actually receive",
+    badge: "Inbox",
     color: "#D86B23",
-    desc: "Uses competitor-engagement signals to draft an email. Phase one sends email only.",
+    desc: "The inbox stays empty until someone writes back. A draft appears only when one was generated for that reply.",
   },
   {
-    tag: "[ SIGNAL PLAYBOOK 04 ]",
-    title: "Tech-Stack Displacement",
-    badge: "Stack fingerprints",
+    tag: "[ NOT MEASURED YET ]",
+    title: "Cost and outcomes",
+    badge: "Ledger",
     color: "#059669",
-    desc: "Fingerprints common B2B technologies on target domains so messaging can reference tools they already run — when that connector is enabled.",
+    desc: "Meetings and revenue show up only after they are recorded. Email send cost is a flat 1¢ placeholder, not measured mailbox spend.",
   },
 ];
 
@@ -115,8 +115,8 @@ const PRO_FEATURES = [
   "Intent signals gated by your signal matrix",
   "Website intake to draft ICP + first email",
   "Unified inbox with reply classification",
-  "Smart lead scoring",
-  "AI Copilot draft mode",
+  "No prospects when the signal matrix is empty",
+  "Drafts you can edit before send",
   "Enrichment waterfall (providers activate when API keys are set)",
   "CRM sync contract (wire your MCP/CRM when ready)",
   "Email support during pilots",
@@ -125,7 +125,7 @@ const PRO_FEATURES = [
 const CUSTOM_FEATURES = [
   "Everything in Pro",
   "Custom agent / volume limits for your pilot",
-  "Custom number of prospects contacted/month",
+  "A volume limit you agree for the pilot",
   "More senders with deliverability controls",
   "Dedicated customer success during rollout",
   "Custom integrations as needed",
@@ -137,12 +137,15 @@ export default function Landing() {
   const navigate = useNavigate();
   const [websiteUrl, setWebsiteUrl] = useState("");
   const [footerUrl, setFooterUrl] = useState("");
-  const [muted, setMuted] = useState(true);
   const [activeRail, setActiveRail] = useState(0);
   const [browserTab, setBrowserTab] = useState("replies");
 
   function launchWithUrl(rawUrl) {
-    const cleaned = (rawUrl || websiteUrl || "https://stripe.com").trim();
+    const cleaned = (rawUrl || websiteUrl || "").trim();
+    if (!cleaned) {
+      navigate(user ? "/" : "/signup");
+      return;
+    }
     try {
       sessionStorage.setItem("onboarding_website", cleaned);
       localStorage.setItem("onboarding_website", cleaned);
@@ -189,7 +192,7 @@ export default function Landing() {
               Playbooks<span className="gb-nav-sup">02</span>
             </Link>
             <a href="#case-studies" className="gb-nav-link">
-              Case Studies<span className="gb-nav-sup">03</span>
+              What it does<span className="gb-nav-sup">03</span>
             </a>
             <a href="#pricing" className="gb-nav-link">
               Pricing<span className="gb-nav-sup">04</span>
@@ -297,16 +300,16 @@ export default function Landing() {
           {/* Hero Main Card */}
           <div className="gb-hero-card">
             <h1 className="gb-hero-h1">
-              Your AI sales agent finds
+              Approved email,
               <br />
-              high-intent prospects and
+              from a campaign
               <br />
-              contacts them for you.
+              you control.
             </h1>
             <p className="gb-hero-sub">
-              Enter your website. Attainly learns your business, finds the right
-              buyers at the right time, and runs personalized outreach across
-              email and social.
+              Enter your website. Attainly drafts an offer, an ICP, and a first
+              email for you to edit. Nothing sends until you approve it. Phase
+              one is email only.
             </p>
 
             {/* Website Input + Launch Button */}
@@ -378,14 +381,6 @@ export default function Landing() {
 
             <div className="gb-browser-stage">
               <div className="gb-browser-grid-overlay" />
-              <button
-                type="button"
-                className="gb-unmute-btn"
-                onClick={() => setMuted((m) => !m)}
-              >
-                {muted ? "Unmute" : "🔊 Live Agent Audio"}
-              </button>
-
               {browserTab === "replies" && (
                 <div style={{ position: "relative", width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   {/* Background blurred floating coral pills matching Screenshot 1 */}
@@ -462,7 +457,7 @@ export default function Landing() {
                         fontWeight: 600,
                       }}
                     >
-                      booked demos ↗
+                      you approve ↗
                     </motion.span>
                   </div>
                 </div>
@@ -470,56 +465,26 @@ export default function Landing() {
 
               {browserTab === "signals" && (
                 <div style={{ zIndex: 2, width: "86%", background: "#fff", border: "var(--gb-hairline)", padding: 18, textAlign: "left" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
-                    <span style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, color: "#FA651E" }}>
-                      ● LIVE BUYING SIGNAL STREAM
-                    </span>
-                    <GradientPill variant="mint">20 Signal Types Active</GradientPill>
+                  <div style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, color: "#FA651E", marginBottom: 8 }}>
+                    SIGNAL MATRIX
                   </div>
-                  {[
-                    { who: "Liam Chen · Head of Sales @ Veloce", sig: "Liked competitor post (Clay)", score: "92%" },
-                    { who: "Emma Thompson · VP GTM @ Arcline", sig: "Visited /pricing page twice", score: "89%" },
-                    { who: "Noah Patel · CRO @ LatticeFlow", sig: "Hiring 4 SDRs", score: "95%" },
-                  ].map((item) => (
-                    <div
-                      key={item.who}
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        padding: "9px 10px",
-                        borderTop: "1px solid #EAEAEA",
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                        <AttainlyMark size={18} />
-                        <div>
-                          <strong>{item.who}</strong>
-                          <div style={{ color: "#777", fontSize: 11.5 }}>{item.sig}</div>
-                        </div>
-                      </div>
-                      <GradientPill variant="peach">{item.score} Match</GradientPill>
-                    </div>
-                  ))}
+                  <strong style={{ fontSize: 14 }}>No live buyer stream on this page.</strong>
+                  <p style={{ fontSize: 12.5, color: "#444", margin: "8px 0 0" }}>
+                    Prospects appear in your workspace only after you add a contact or an allowed signal is actually stored.
+                    This preview does not list people, companies, LinkedIn activity, or pricing-page visits.
+                  </p>
                 </div>
               )}
 
               {browserTab === "copilot" && (
                 <div style={{ zIndex: 2, width: "86%", background: "#fff", border: "var(--gb-hairline)", padding: 18, textAlign: "left" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-                    <strong style={{ fontSize: 13 }}>Email draft · approve before send</strong>
-                    <GradientPill variant="yellow">AI Copilot Ready</GradientPill>
-                  </div>
+                  <strong style={{ fontSize: 13 }}>Drafts stay unsent until you approve</strong>
                   <p style={{ fontSize: 12.5, color: "#333", background: "#F5F4F3", padding: 12, margin: "8px 0" }}>
-                    “Hey Liam — saw your comment on outbound signal stacking. Since Veloce is scaling the AE pod this quarter, thought I'd share how teams automate post-engagement outreach. Open to a 12-min walkthrough Thursday?”
+                    A reply draft is shown only when one was generated for a real thread. This preview does not send email and does not claim inbox placement.
                   </p>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button type="button" className="gb-dark-btn" style={{ padding: "6px 14px", fontSize: 12 }} onClick={() => launchWithUrl(websiteUrl)}>
-                      Approve &amp; Send
-                    </button>
-                    <GradientPill variant="mint">SPF/DMARC Verified</GradientPill>
-                  </div>
+                  <button type="button" className="gb-dark-btn" style={{ padding: "6px 14px", fontSize: 12 }} onClick={() => launchWithUrl(websiteUrl)}>
+                    Start with your website
+                  </button>
                 </div>
               )}
             </div>
@@ -530,7 +495,7 @@ export default function Landing() {
             <div className="gb-logos-caption">
               <PulseDot size={8} />
               <span>
-                Built around <strong>tenant-scoped intent signals</strong>, enrichment waterfalls, and CRM sync when you wire them.
+                Phase one is Gmail, approval, and the signal matrix you define. LinkedIn, bought contact databases, and CRM sync are not part of this pilot.
               </span>
             </div>
             <div className="gb-logo-grid">
@@ -583,11 +548,11 @@ export default function Landing() {
               <div>
                 <HeaderTag variant={1} text="1/4" />
               </div>
-              <h3>Finds &amp; scores your best leads first</h3>
+              <h3>Only signals you allow</h3>
               <p>
-                Your agent detects buying &amp; social signals, scores every
-                prospect against your ideal customer, and prioritizes the ones
-                most likely to convert, before reaching out.
+                You define the signal matrix. Attainly does not invent buyers,
+                funding rounds, or social activity. An empty matrix creates
+                nothing.
               </p>
             </div>
             <div className="gb-feature-visual-box">
@@ -603,11 +568,10 @@ export default function Landing() {
               <div>
                 <HeaderTag variant={1} text="2/4" />
               </div>
-              <h3>Only your best prospects. Nothing else.</h3>
+              <h3>Contacts you add, or signals that exist</h3>
               <p>
-                Every lead is pre-filtered to match your ideal buyer profile.
-                Your agent never wastes a message on someone who was never going
-                to buy.
+                A prospect is a person you imported or one created from a stored,
+                allowed signal. There is no hidden list of buyers on this page.
               </p>
             </div>
             <div className="gb-feature-visual-box">
@@ -623,27 +587,12 @@ export default function Landing() {
               <div>
                 <HeaderTag variant={1} text="3/4" />
               </div>
-              <h3>Outbound email that earns replies</h3>
+              <h3>Email, checked, then approved</h3>
               <p>
-                AI-assisted drafts go through deliverability checks and human
-                approval, then send from healthy mailboxes — so pilots stay
-                trustworthy.
+                Drafts go through deliverability checks and human approval, then
+                send from a healthy mailbox. That does not promise inbox placement
+                or replies.
               </p>
-              <div
-                style={{
-                  marginTop: 22,
-                  paddingTop: 12,
-                  borderTop: "1px solid #EAEAEA",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: 12,
-                  color: "#777",
-                }}
-              >
-                <span>Powered by</span>
-                <span style={{ color: "#D86B23", fontWeight: 700 }}>✳ Claude</span>
-              </div>
             </div>
             <div className="gb-feature-visual-box">
               <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
@@ -658,11 +607,10 @@ export default function Landing() {
               <div>
                 <HeaderTag variant={1} text="4/4" />
               </div>
-              <h3>Gets better every week</h3>
+              <h3>A ledger, not a growth chart</h3>
               <p>
-                Your agent tracks what converts, adjusts automatically, and
-                benchmarks your campaigns against top performers in your
-                industry.
+                Cost and outcomes are recorded when they happen. The product does
+                not auto-tune copy or compare you with other companies.
               </p>
               <div style={{ marginTop: 18 }}>
                 <button
@@ -694,11 +642,11 @@ export default function Landing() {
           <h2 className="gb-section-h2">
             <PulseDot size={10} />
             <span>
-              <span className="gb-accent">3 minutes</span> to set up. First results today.
+              <span className="gb-accent">A few minutes</span> to draft a campaign you can edit.
             </span>
           </h2>
           <p className="gb-section-sub">
-            Enter your website. Your agent takes it from there.
+            Enter your website. You review the draft before anything sends.
           </p>
         </div>
 
@@ -740,13 +688,13 @@ export default function Landing() {
             <div className="gb-step-row" onMouseEnter={() => setActiveRail(1)}>
               <div>
                 <HeaderTag variant={1} icon="arrow" text="02" />
-                <h3>Your agent finds your buyers</h3>
+                <h3>You approve the email</h3>
                 <p>
-                  It detects buying signals, scores your best prospects, and
-                  starts contacting them by email, after you approve the draft.
+                  Add contacts, or allow a signal that was actually stored.
+                  Email goes out only after you approve the draft. LinkedIn is off.
                 </p>
                 <div className="gb-step-foot">
-                  Outbound that used to require a full team now runs with AI.
+                  No send without a healthy mailbox and your approval.
                 </div>
               </div>
               <GlassMailLinkedInVisual />
@@ -756,14 +704,13 @@ export default function Landing() {
             <div className="gb-step-row" onMouseEnter={() => setActiveRail(2)}>
               <div>
                 <HeaderTag variant={1} icon="arrow" text="03" />
-                <h3>Demos land in your calendar</h3>
+                <h3>Replies show up when someone writes back</h3>
                 <p>
-                  You wake up to qualified leads already interested. Replies are
-                  already drafted. And your pipeline keeps growing in the
-                  background every single day.
+                  The inbox stays empty until a real reply arrives. A meeting is
+                  recorded only after one is booked. Nothing here is a sample thread.
                 </p>
                 <div className="gb-step-foot" style={{ marginBottom: 16 }}>
-                  This is what sales was always supposed to feel like.
+                  Classification is real. Outcomes are not filled in.
                 </div>
                 <button
                   type="button"
@@ -795,7 +742,7 @@ export default function Landing() {
             </span>
           </h2>
           <p className="gb-section-sub">
-            Your agent handles everything from lead research to booked meetings, so your team shows up only to close.
+            Website intake, approved email, reply classification, and a cost ledger. Meetings appear only after they are booked.
           </p>
         </div>
 
@@ -831,10 +778,10 @@ export default function Landing() {
           <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
           <h2 className="gb-section-h2">
             <PulseDot size={10} />
-            <span>One agent. Replaces your entire outreach stack.</span>
+            <span>Email, approval, and a ledger.</span>
           </h2>
           <p className="gb-section-sub">
-            Stop paying for tools that don't talk to each other. Attainly handles it end to end, for a fraction of the price.
+            Phase one does not replace a contact database, a LinkedIn automation tool, or a CRM. It sends approved email and records what happened.
           </p>
         </div>
 
@@ -955,7 +902,7 @@ export default function Landing() {
             </span>
           </h2>
           <p className="gb-section-sub">
-            Warm Leads Found. Multichannel campaigns deployed. All in 10 Minutes
+            Email campaigns with human approval. No multichannel promise.
           </p>
         </div>
 
@@ -965,14 +912,14 @@ export default function Landing() {
             <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
             <HeaderTag variant={3} text="PRO" />
             <div className="gb-pricing-price">
-              $ 89<span>/month</span>
+              ₹7,900<span>/month</span>
             </div>
             <p style={{ fontSize: 13.5, color: "#333", lineHeight: 1.45, margin: "0 0 14px" }}>
-              Your first AI sales rep. For founders and sales reps who run their own outbound.
+              Approved outbound email for founders and small sales teams. INR, same amount as Billing. Starter is ₹2,900/month.
             </p>
             <div style={{ display: "flex", gap: 6, marginBottom: 18 }}>
               <GradientPill variant="mint">Email</GradientPill>
-              <GradientPill variant="yellow">Socials</GradientPill>
+              <GradientPill variant="yellow">Human approval</GradientPill>
             </div>
 
             <CoralExpandButton onClick={() => launchWithUrl(websiteUrl)}>
@@ -1001,11 +948,11 @@ export default function Landing() {
               Talk with us
             </div>
             <p style={{ fontSize: 13.5, color: "#333", lineHeight: 1.45, margin: "0 0 18px" }}>
-              For sales teams (3+) looking to scale their multichannel outreach with AI.
+              For teams that want a higher send volume, still with approval and a healthy mailbox.
             </p>
 
             <CoralExpandButton onClick={() => launchWithUrl(websiteUrl)}>
-              Get a demo →
+              Start a pilot →
             </CoralExpandButton>
 
             <div className="gb-pricing-included-box">
@@ -1067,12 +1014,12 @@ export default function Landing() {
                 margin: "0 0 10px",
               }}
             >
-              Your next <span style={{ color: "#D86B23" }}>10 customers</span>
+              Draft the campaign.
               <br />
-              are already out there.
+              You approve the send.
             </h2>
             <p style={{ fontSize: 13.5, color: "#666", margin: "0 0 22px" }}>
-              Enter your website and watch your AI agent find warm prospects in under 3 minutes.
+              Enter your website to draft an offer and a first email. Prospects are not invented, and nothing sends from this page.
             </p>
             <form className="gb-url-bar" onSubmit={handleFooterSubmit} style={{ marginBottom: 0 }}>
               <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
@@ -1125,8 +1072,8 @@ export default function Landing() {
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13 }}>
                 <a href="#features" style={{ color: "#555" }}>Intent Signal Matrix</a>
-                <a href="#features" style={{ color: "#555" }}>Website Visitor Pixel (wv.js)</a>
-                <a href="#pricing" style={{ color: "#555" }}>Pricing ($89/mo Pro)</a>
+                <a href="#features" style={{ color: "#555" }}>Human approval before send</a>
+                <a href="#pricing" style={{ color: "#555" }}>Pricing (₹7,900/mo Pro)</a>
                 <Link to="/login" style={{ color: "#555" }}>Agent Cockpit Login</Link>
               </div>
             </div>
@@ -1197,14 +1144,14 @@ function IsometricTilePattern({ className = "", style = {} }) {
 
 function FunnelSignalsVisual() {
   const avatars = [
-    { x: 42, y: 42, label: "AL", c: "#1F2937" },
-    { x: 86, y: 28, label: "MC", c: "#D86B23" },
-    { x: 145, y: 48, label: "SR", c: "#059669" },
-    { x: 255, y: 30, label: "KT", c: "#4F46E5" },
-    { x: 318, y: 44, label: "JD", c: "#B91C1C" },
-    { x: 356, y: 78, label: "LP", c: "#0E7490" },
-    { x: 64, y: 86, label: "RB", c: "#7C3AED" },
-    { x: 198, y: 66, label: "NW", c: "#EA580C" },
+    { x: 42, y: 42, label: "", c: "#1F2937" },
+    { x: 86, y: 28, label: "", c: "#D86B23" },
+    { x: 145, y: 48, label: "", c: "#059669" },
+    { x: 255, y: 30, label: "", c: "#4F46E5" },
+    { x: 318, y: 44, label: "", c: "#B91C1C" },
+    { x: 356, y: 78, label: "", c: "#0E7490" },
+    { x: 64, y: 86, label: "", c: "#7C3AED" },
+    { x: 198, y: 66, label: "", c: "#EA580C" },
   ];
 
   return (
@@ -1219,19 +1166,19 @@ function FunnelSignalsVisual() {
         <g transform="translate(150, 18)">
           <rect width="104" height="22" rx="11" fill="#FFF1EC" stroke="#FD8A6B" strokeWidth="0.8" />
           <text x="52" y="14" textAnchor="middle" fill="#D86B23" fontSize="8.5" fontFamily="DM Mono">
-            Active in your space
+            Signal you allow
           </text>
         </g>
         <g transform="translate(32, 92)">
           <rect width="112" height="22" rx="11" fill="#FFF1EC" stroke="#FD8A6B" strokeWidth="0.8" />
           <text x="56" y="14" textAnchor="middle" fill="#D86B23" fontSize="8.5" fontFamily="DM Mono">
-            Follows your company
+            Email only
           </text>
         </g>
         <g transform="translate(248, 92)">
           <rect width="122" height="22" rx="11" fill="#FFF1EC" stroke="#FD8A6B" strokeWidth="0.8" />
           <text x="61" y="14" textAnchor="middle" fill="#D86B23" fontSize="8.5" fontFamily="DM Mono">
-            Competitor engagement
+            You approve the send
           </text>
         </g>
 
@@ -1270,23 +1217,11 @@ function FunnelSignalsVisual() {
 }
 
 function ProspectScannerVisual() {
-  const rows = [
-    { name: "Liam Chen", role: "Head of Sales", badge: "Hot", score: "92%", faded: false },
-    { name: "Emma Thompson", role: "Marketing Director", badge: "Hot", score: "85%", faded: false },
-    { name: "Noah Patel", role: "Product Manager", badge: "Warm", score: "78%", faded: true },
-  ];
-
   return (
     <div style={{ position: "relative", width: "100%", padding: "18px 24px", display: "flex", flexDirection: "column", gap: 8 }}>
-      {/* Dimmed unfiltered top rows */}
-      <div style={{ opacity: 0.35, filter: "blur(0.6px)", display: "flex", flexDirection: "column", gap: 6, width: "76%", margin: "0 auto" }}>
-        <div style={{ background: "#fff", border: "1px solid #E5E5E5", borderRadius: 6, padding: "6px 12px", fontSize: 11 }}>
-          <strong>Emma Thompson</strong> · <span style={{ color: "#888" }}>Marketing Director</span>
-        </div>
-        <div style={{ background: "#fff", border: "1px solid #E5E5E5", borderRadius: 6, padding: "6px 12px", fontSize: 11 }}>
-          <strong>Noah Patel</strong> · <span style={{ color: "#888" }}>Product Manager</span>
-        </div>
-      </div>
+      <p style={{ margin: 0, fontSize: 12, color: "#555", textAlign: "center" }}>
+        No sample prospects. Names appear after you add a contact or a real signal is stored.
+      </p>
 
       {/* Center Pulsing Attainly Radar Scanner Emblem — official lockup */}
       <div style={{ position: "relative", display: "flex", justifyContent: "center", margin: "-6px 0" }}>
@@ -1311,76 +1246,12 @@ function ProspectScannerVisual() {
         </motion.div>
       </div>
 
-      {/* Rich Scored Prospect Cards */}
-      {rows.map((r) => (
-        <div
-          key={r.name}
-          style={{
-            opacity: r.faded ? 0.5 : 1,
-            background: "#FFFFFF",
-            border: "1px solid rgba(0,0,0,0.1)",
-            borderRadius: 8,
-            padding: "9px 14px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            boxShadow: "0 4px 12px rgba(0,0,0,0.03)",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <AttainlyMark size={18} />
-            <div>
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0A0A0A" }}>{r.name}</div>
-              <div style={{ fontSize: 10.5, color: "#777" }}>{r.role}</div>
-            </div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span
-              style={{
-                background: "#FFE4DE",
-                color: "#FF462E",
-                fontSize: 10,
-                fontFamily: "var(--gb-font-mono)",
-                padding: "2px 7px",
-                borderRadius: 99,
-                fontWeight: 600,
-              }}
-            >
-              🔥 {r.badge}
-            </span>
-            <span
-              style={{
-                background: "#FA651E",
-                color: "#FFFFFF",
-                fontSize: 10,
-                fontFamily: "var(--gb-font-mono)",
-                padding: "2px 7px",
-                borderRadius: 99,
-                fontWeight: 600,
-              }}
-            >
-              {r.score}
-            </span>
-          </div>
-        </div>
-      ))}
     </div>
   );
 }
 
 function CalendarBookingsVisual() {
-  const slots = [
-    { col: 1, row: 1, title: "Demo - Sarah M.", sub: "9:30 AM", bg: "#FEF08A" },
-    { col: 1, row: 2, title: "Intro - Alex K.", sub: "11:00 AM", bg: "#FFEDD5" },
-    { col: 1, row: 4, title: "Call - Marcus T.", sub: "2:00 PM", bg: "#E0F2FE" },
-    { col: 2, row: 1, title: "Demo - David R.", sub: "10:00 AM", bg: "#DCFCE7" },
-    { col: 2, row: 3, title: "Follow-up - Lisa", sub: "1:00 PM", bg: "#E0F2FE" },
-    { col: 2, row: 5, title: "Discovery - Raj", sub: "4:00 PM", bg: "#DCFCE7" },
-    { col: 3, row: 2, title: "Call - Tom B.", sub: "11:30 AM", bg: "#FFEDD5" },
-    { col: 3, row: 4, title: "Demo - Chloe", sub: "2:30 PM", bg: "#FEF08A" },
-    { col: 4, row: 2, title: "Intro - Nina", sub: "11:00 AM", bg: "#DCFCE7" },
-    { col: 4, row: 5, title: "Demo - Victor", sub: "3:30 PM", bg: "#FFEDD5" },
-  ];
+  const slots = [];
 
   return (
     <div style={{ width: "92%", background: "#FFFFFF", border: "1px solid #EAEAEA", padding: 12 }}>
@@ -1397,6 +1268,11 @@ function CalendarBookingsVisual() {
             {t}
           </div>
         ))}
+        {slots.length === 0 && (
+          <div style={{ gridColumn: "2 / span 4", gridRow: "2 / span 3", fontSize: 12, color: "#666", display: "flex", alignItems: "center" }}>
+            No meetings in this preview. A meeting appears only after one is booked.
+          </div>
+        )}
         {slots.map((s, idx) => (
           <motion.div
             key={idx}
@@ -1438,7 +1314,7 @@ export function WeeklyClusterVisual() {
           <circle cx="62" cy="100" r="3" fill="#FF5733" />
         </svg>
         <div style={{ textAlign: "center", fontFamily: "var(--gb-font-mono)", fontSize: 11, color: "#333", borderTop: "1px solid #EAEAEA", paddingTop: 8 }}>
-          Week 1
+          Draft
         </div>
       </div>
 
@@ -1469,7 +1345,7 @@ export function WeeklyClusterVisual() {
           ))}
         </svg>
         <div style={{ textAlign: "center", fontFamily: "var(--gb-font-mono)", fontSize: 11, color: "#333", borderTop: "1px solid #EAEAEA", paddingTop: 8 }}>
-          Week 3
+          Approve
         </div>
       </div>
 
@@ -1504,7 +1380,7 @@ export function WeeklyClusterVisual() {
           ))}
         </svg>
         <div style={{ textAlign: "center", fontFamily: "var(--gb-font-mono)", fontSize: 11, color: "#333", borderTop: "1px solid #EAEAEA", paddingTop: 8 }}>
-          Week 5
+          Ledger
         </div>
       </div>
     </div>
@@ -1637,23 +1513,17 @@ function VennDiagramSection() {
 
         {/* Replaced Tool Names Inside Circles */}
         {/* Top-Left: Lead finding */}
-        <text x="315" y="102" fontSize="10.5" fontWeight="700" fill="#222">✳ Apollo</text>
-        <circle cx="302" cy="126" r="7" fill="#0A66C2" />
-        <text x="299" y="129" fontSize="8" fill="#FFF" fontWeight="700">in</text>
-        <text x="292" y="154" fontSize="10" fontWeight="700" fill="#B91C1C">🈵 zoominfo</text>
+        <text x="300" y="118" fontSize="11" fontWeight="700" fill="#222">Gmail</text>
+        <text x="292" y="142" fontSize="10" fontWeight="600" fill="#444">Approval</text>
 
-        {/* Top-Right: Signal tracking */}
-        <text x="442" y="110" fontSize="11" fontWeight="700" fill="#0284C7">🫧 clay</text>
-        <text x="440" y="142" fontSize="9.5" fontWeight="600" fill="#444">👻 PhantomBuster</text>
+        <text x="430" y="118" fontSize="11" fontWeight="700" fill="#0284C7">Signal matrix</text>
+        <text x="438" y="142" fontSize="10" fontWeight="600" fill="#444">You define it</text>
 
-        {/* Bottom-Left: Copywriting */}
-        <text x="285" y="242" fontSize="11" fontWeight="700" fill="#D86B23">✳ Claude</text>
-        <text x="308" y="272" fontSize="12" fontWeight="700" fill="#141414">❂ OpenAI</text>
+        <text x="292" y="248" fontSize="11" fontWeight="700" fill="#D86B23">Classifier</text>
+        <text x="300" y="272" fontSize="10" fontWeight="600" fill="#141414">Real replies</text>
 
-        {/* Bottom-Right: Sequencing */}
-        <text x="434" y="242" fontSize="10" fontWeight="700" fill="#141414">▲ amplemarket</text>
-        <text x="442" y="264" fontSize="10.5" fontWeight="700" fill="#2563EB">▣ lemlist</text>
-        <text x="432" y="286" fontSize="10" fontWeight="700" fill="#222">✳ Apollo</text>
+        <text x="448" y="248" fontSize="11" fontWeight="700" fill="#141414">Ledger</text>
+        <text x="430" y="272" fontSize="10" fontWeight="600" fill="#2563EB">Recorded cost</text>
 
         {/* Center Attainly Intersection Emblem — official rising-arrow lockup */}
         <g transform="translate(318, 179)">
@@ -1710,13 +1580,13 @@ function VennDiagramSection() {
 
 function IntegrationsFanDiagram() {
   const tools = [
-    { name: "Clay", bg: "#FFFFFF", fg: "#0284C7", symbol: "C" },
-    { name: "Pipedrive", bg: "#017737", fg: "#FFFFFF", symbol: "p" },
-    { name: "HubSpot", bg: "#FF5C35", fg: "#FFFFFF", symbol: "♓" },
-    { name: "Slack", bg: "#FFFFFF", fg: "#E01E5A", symbol: "❖" },
-    { name: "Claude", bg: "#FFFFFF", fg: "#D97757", symbol: "✳" },
-    { name: "Zapier", bg: "#FF4F00", fg: "#FFFFFF", symbol: "zapier" },
-    { name: "Salesforce", bg: "#FFFFFF", fg: "#00A1E0", symbol: "☁" },
+    { name: "Gmail", bg: "#FFFFFF", fg: "#D86B23", symbol: "✉" },
+    { name: "Approval", bg: "#141414", fg: "#FFFFFF", symbol: "✓" },
+    { name: "Inbox", bg: "#FFFFFF", fg: "#141414", symbol: "↩" },
+    { name: "Calendar", bg: "#FFFFFF", fg: "#1D4ED8", symbol: "▦" },
+    { name: "Health", bg: "#169B52", fg: "#FFFFFF", symbol: "♥" },
+    { name: "Ledger", bg: "#FFFFFF", fg: "#141414", symbol: "$" },
+    { name: "Not CRM", bg: "#F5F4F3", fg: "#666666", symbol: "—" },
   ];
 
   const xPositions = [65, 165, 265, 365, 465, 565, 665];

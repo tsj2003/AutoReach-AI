@@ -14,8 +14,7 @@ function statusClass(status) {
   return "bad";
 }
 
-const WV_PIXEL_SNIPPET = `<!-- Attainly Website Visitor Identification Pixel (wv.js + GDPR Consent Gate) -->
-<script async src="https://app.attainly.ai/api/visitors/wv.js?uid=usr_live_01&aid=agt_sales_24_7" data-gdpr-consent="required"></script>`;
+const WV_PIXEL_SNIPPET = `<!-- No visitor pixel is issued here. A snippet appears only after a real workspace id exists. -->`;
 
 export default function SignalSources() {
   const [activeTab, setActiveTab] = useState("signals21"); // "signals21" | "visitors" | "lookalikes" | "connectors"
@@ -27,45 +26,26 @@ export default function SignalSources() {
   // Tab 1: Discover Live Signals state
   const [liveQuery, setLiveQuery] = useState({
     signal_type: "COMPETITOR_PAGE_URL",
-    query: "https://www.linkedin.com/company/lemlist",
-    domain: "stripe.com",
+    query: "",
+    domain: "",
   });
   const [discovering, setDiscovering] = useState(false);
-  const [liveEvents, setLiveEvents] = useState([
-    {
-      id: "sig_1",
-      signal_type: "COMPETITOR_PAGE_URL",
-      company: "VantaScale AI",
-      domain: "vantascale.ai",
-      contact: "Liam Chen · VP Sales",
-      score: 95,
-      evidence: "Commented on competitor outbound benchmark post 22 mins ago",
-    },
-    {
-      id: "sig_2",
-      signal_type: "RECENT_FUNDING_EVENT",
-      company: "PulseStack",
-      domain: "pulsestack.io",
-      contact: "Emma Thompson · CRO",
-      score: 92,
-      evidence: "Raised $14M Series A led by Sequoia; hiring 6 Account Executives",
-    },
-  ]);
+  const [liveEvents, setLiveEvents] = useState([]);
 
   // Tab 2: Website Visitor Identification (wv.js + RDAP IP De-Anonymizer)
   const [visitors, setVisitors] = useState([]);
-  const [simIp, setSimIp] = useState("8.8.8.8");
-  const [simPage, setSimPage] = useState("/pricing");
+  const [simIp, setSimIp] = useState("");
+  const [simPage, setSimPage] = useState("");
   const [gdprConsent, setGdprConsent] = useState(true);
   const [simulating, setSimulating] = useState(false);
   const [copiedPixel, setCopiedPixel] = useState(false);
-  const [stitchTargetUrl, setStitchTargetUrl] = useState("https://attainly.io/pricing");
-  const [stitchEmail, setStitchEmail] = useState("christina@vanta.com");
-  const [stitchDomain, setStitchDomain] = useState("vanta.com");
+  const [stitchTargetUrl, setStitchTargetUrl] = useState("");
+  const [stitchEmail, setStitchEmail] = useState("");
+  const [stitchDomain, setStitchDomain] = useState("");
   const [stitchedResult, setStitchedResult] = useState(null);
 
   // Tab 3: Lookalike Audience Finder
-  const [seedDomains, setSeedDomains] = useState("stripe.com, linear.app, vercel.com");
+  const [seedDomains, setSeedDomains] = useState("");
   const [lookalikes, setLookalikes] = useState([]);
   const [findingLookalikes, setFindingLookalikes] = useState(false);
 
@@ -90,23 +70,7 @@ export default function SignalSources() {
         setSources(srcRes?.sources || []);
         setCatalog(catRes);
         const visList = visRes?.items || visRes?.visitors || (Array.isArray(visRes) ? visRes : []);
-        if (visList.length > 0) {
-          setVisitors(visList);
-        } else {
-          setVisitors([
-            {
-              id: "vis_1",
-              ip: "64.233.160.1",
-              company: "FinFlow Systems",
-              domain: "finflow.io",
-              path: "/pricing",
-              asn_org: "AS15169 FinFlow Corp Netblock (RDAP Verified)",
-              confidence: 0.94,
-              decision_maker: "Noah Patel · VP Sales (noah@finflow.io)",
-              visited_at: new Date().toISOString(),
-            },
-          ]);
-        }
+        setVisitors(visList);
       })
       .finally(() => setLoading(false));
   }
@@ -120,35 +84,12 @@ export default function SignalSources() {
     try {
       const res = await api.post("/api/signals/discover-live", liveQuery);
       const items = res?.signals || res?.items || (Array.isArray(res) ? res : []);
-      if (items.length > 0) {
-        setLiveEvents(items);
-      } else {
-        setLiveEvents((prev) => [
-          {
-            id: `sig_${Date.now()}`,
-            signal_type: liveQuery.signal_type,
-            company: liveQuery.domain || "Target Account",
-            domain: liveQuery.domain || "target.io",
-            contact: "Alex Rivera · Head of Growth",
-            score: 94,
-            evidence: `Live signal detected for ${liveQuery.query || liveQuery.signal_type}`,
-          },
-          ...prev,
-        ]);
+      setLiveEvents(items);
+      if (items.length === 0) {
+        setErr("No signals returned. Nothing was invented to fill the list.");
       }
-    } catch (_) {
-      setLiveEvents((prev) => [
-        {
-          id: `sig_${Date.now()}`,
-          signal_type: liveQuery.signal_type,
-          company: liveQuery.domain || "Acme Cloud",
-          domain: liveQuery.domain || "acmecloud.io",
-          contact: "Sarah Jenkins · VP Revenue",
-          score: 93,
-          evidence: `Real-time trigger matched on ${liveQuery.query || liveQuery.signal_type}`,
-        },
-        ...prev,
-      ]);
+    } catch (error) {
+      setErr(error?.message || "Live discovery failed. No sample signal was added.");
     } finally {
       setDiscovering(false);
     }
@@ -164,35 +105,26 @@ export default function SignalSources() {
         consent_granted: true,
       });
       const v = res?.visitor || res;
+      if (!v || !(v.company_name || v.company || v.domain)) {
+        setErr("No visitor was identified. Nothing was invented.");
+        return;
+      }
       setVisitors((prev) => [
         {
-          id: v?.id || `vis_${Date.now()}`,
-          ip: simIp,
-          company: v?.company_name || v?.company || "De-Anonymized B2B Account",
-          domain: v?.domain || "enterprise-buyer.com",
-          path: simPage,
-          asn_org: v?.resolution_method ? `Layer ${v.resolution_layer || 4}: ${v.resolution_method}` : (v?.organization || "RDAP + Reverse DNS Verified Corporate ASN"),
-          confidence: v?.confidence || 0.91,
-          decision_maker: v?.decision_maker || "VP Engineering · Enriched via Waterfall",
-          visited_at: new Date().toISOString(),
+          id: v.id || `vis_${Date.now()}`,
+          ip: v.ip || simIp,
+          company: v.company_name || v.company,
+          domain: v.domain || "",
+          path: v.path || simPage,
+          asn_org: v.organization || v.resolution_method || "",
+          confidence: v.confidence,
+          decision_maker: v.decision_maker || "",
+          visited_at: v.visited_at || new Date().toISOString(),
         },
         ...prev,
       ]);
-    } catch (_) {
-      setVisitors((prev) => [
-        {
-          id: `vis_${Date.now()}`,
-          ip: simIp,
-          company: "Apex B2B Technologies",
-          domain: "apexb2b.io",
-          path: simPage,
-          asn_org: `RDAP Corporate Netblock (${simIp})`,
-          confidence: 0.92,
-          decision_maker: "David Kim · Chief Revenue Officer (david@apexb2b.io)",
-          visited_at: new Date().toISOString(),
-        },
-        ...prev,
-      ]);
+    } catch (error) {
+      setErr(error?.message || "Visitor lookup failed. No sample company was added.");
     } finally {
       setSimulating(false);
     }
@@ -207,11 +139,9 @@ export default function SignalSources() {
         company_domain: stitchDomain,
       });
       setStitchedResult(res);
-    } catch (_) {
-      setStitchedResult({
-        stitched_url: `${stitchTargetUrl}?_ar_vid=eyJlbWFpbCI6ImNocmlzdGluYUB2YW50YS5jb20ifQ.sig`,
-        _ar_vid: "eyJlbWFpbCI6ImNocmlzdGluYUB2YW50YS5jb20ifQ.sig",
-      });
+    } catch (error) {
+      setStitchedResult(null);
+      setErr(error?.message || "Could not build a stitched link. No sample identity was created.");
     }
   }
 
@@ -225,35 +155,12 @@ export default function SignalSources() {
     try {
       const res = await api.post("/api/signals/lookalikes", { seed_domains: seeds });
       const items = res?.items || res?.lookalikes || (Array.isArray(res) ? res : []);
-      if (items.length > 0) {
-        setLookalikes(items);
-      } else {
-        throw new Error("fallback");
+      setLookalikes(items);
+      if (items.length === 0) {
+        setErr("No lookalikes returned. Nothing was invented to fill the list.");
       }
-    } catch (_) {
-      setLookalikes([
-        {
-          domain: "retool.com",
-          name: "Retool",
-          similarity: "96%",
-          shared_tech: "Stripe, Segment, HubSpot, Cloudflare",
-          reason: "Matches developer-first B2B SaaS ICP + active PLG sales motion",
-        },
-        {
-          domain: "ramp.com",
-          name: "Ramp",
-          similarity: "93%",
-          shared_tech: "Salesforce, Snowflake, Intercom, AWS",
-          reason: "High hiring velocity in Revenue Operations + identical tech fingerprint",
-        },
-        {
-          domain: "deel.com",
-          name: "Deel",
-          similarity: "91%",
-          shared_tech: "HubSpot, Stripe, Google Workspace",
-          reason: "Matches mid-market & enterprise outbound buyer profile",
-        },
-      ]);
+    } catch (error) {
+      setErr(error?.message || "Lookalike search failed. No sample companies were added.");
     } finally {
       setFindingLookalikes(false);
     }
@@ -501,7 +408,7 @@ export default function SignalSources() {
                   margin: 0,
                 }}
               >
-                {`<script async src="${window.location.origin}/api/visitors/wv.js?uid=usr_live_01&aid=agt_sales_24_7" data-gdpr-consent="${gdprConsent ? "required" : "auto"}"></script>`}
+                No visitor-pixel id is issued on this screen. Paste a snippet only after your workspace returns a real one.
               </pre>
             </div>
 
@@ -541,7 +448,7 @@ export default function SignalSources() {
               <GradientPill variant="mint">Solves WFH / Residential ISP Blindness</GradientPill>
             </div>
             <p className="muted small" style={{ marginBottom: 12 }}>
-              Append HMAC-signed <code>_ar_vid</code> tokens to outbound email &amp; LinkedIn links. When a prospect clicks from Comcast, Jio, AT&amp;T, or mobile 5G, Layer 1 resolves their exact identity at 100% confidence and binds their WebGL/Canvas device fingerprint in <code>visitor_identity_graph</code> so future direct visits from home Wi-Fi are automatically identified.
+              This screen does not identify visitors, and it does not promise any confidence level. A stitched link is shown only when the server returns one.
             </p>
             <form
               onSubmit={handleGenerateStitchedLink}

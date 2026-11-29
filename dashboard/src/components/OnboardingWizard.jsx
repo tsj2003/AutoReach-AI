@@ -10,13 +10,13 @@ import {
 } from "./gojiberry/index.js";
 
 const SIGNAL_CATALOG = [
-  { key: "SEARCH_KEYWORD", label: "LinkedIn Keyword Engagement", pill: "peach" },
-  { key: "RECENT_ACTIVITY", label: "Top 5% active profiles in your ICP", pill: "mint" },
-  { key: "RECENTLY_CHANGED_JOB", label: "Recent job changes (< 90 days)", pill: "yellow" },
-  { key: "RECENT_FUNDING_EVENT", label: "Companies that recently raised funds", pill: "peach" },
-  { key: "HIRING", label: "Companies hiring right now", pill: "yellow" },
-  { key: "TECHNOLOGY", label: "Tech Stack Match", pill: "mint" },
-  { key: "COMPETITOR_PAGE_URL", label: "Competitor Post Likers/Commenters", pill: "yellow" },
+  { key: "SEARCH_KEYWORD", label: "Keyword phrase (not collected from LinkedIn in phase one)", pill: "peach" },
+  { key: "RECENT_ACTIVITY", label: "Recent activity — only if a source actually stores it", pill: "mint" },
+  { key: "RECENTLY_CHANGED_JOB", label: "Job change — only if a source actually stores it", pill: "yellow" },
+  { key: "RECENT_FUNDING_EVENT", label: "Funding — only if a source actually stores it", pill: "peach" },
+  { key: "HIRING", label: "Hiring — only if a source actually stores it", pill: "yellow" },
+  { key: "TECHNOLOGY", label: "Tech stack — only if a source actually stores it", pill: "mint" },
+  { key: "COMPETITOR_PAGE_URL", label: "Competitor page — no LinkedIn scrape in phase one", pill: "yellow" },
 ];
 
 const DEFAULT_SEQUENCE = [
@@ -315,23 +315,9 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
                 />
               </label>
 
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 18 }}>
-                <span style={{ fontSize: 12, color: "#888", fontFamily: "var(--gb-font-mono)" }}>Try sample:</span>
-                {["https://stripe.com", "https://linear.app", "https://supabase.com"].map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    className="gb-light-btn"
-                    style={{ padding: "4px 10px", fontSize: 11.5 }}
-                    onClick={() => {
-                      setWebsiteUrl(u);
-                      analyzeSite(u);
-                    }}
-                  >
-                    {u.replace("https://", "")}
-                  </button>
-                ))}
-              </div>
+              <p className="muted small" style={{ marginTop: -8 }}>
+                Use your own site. Analyzing another company’s website does not create their customers in your workspace.
+              </p>
 
               <button className="ob-skip" onClick={onSkip}>
                 Skip for now — explore cockpit
@@ -350,7 +336,7 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
                 {analyzing ? "Analyzing your website…" : `AI Agent Blueprint for ${draft.company_name || "Your Company"}`}
               </h2>
               <p style={{ color: "#666", fontSize: 13, margin: "0 0 16px" }}>
-                Review your extracted ICP, buying signals, and multichannel sequence before launching.
+                Review the draft ICP and first email before you save it. Nothing is sent from this step. Phase one is email only.
               </p>
 
               {draft.need_more_input && (
@@ -455,7 +441,7 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
               {/* Buying & Social Signals Selector */}
               <div style={{ border: "var(--gb-hairline)", padding: 14, marginBottom: 14 }}>
                 <div style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11, fontWeight: 600, marginBottom: 8 }}>
-                  HIGH-INTENT SIGNALS TO TRACK ({draft.selected_signals.length} ACTIVE)
+                  SIGNAL TYPES YOU MAY ALLOW ({draft.selected_signals.length} SELECTED)
                 </div>
                 {draft.search_keywords.length > 0 && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
