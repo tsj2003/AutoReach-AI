@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+from engine.services.apollo_spider_engine import (
+    build_icp_dork_queries,
+    parse_linkedin_dork_snippet,
+    _parse_ddg_reader_markdown,
+)
 from engine.services.people_discovery import (
     DiscoveredBuyer,
     PeopleDiscoveryResult,
@@ -68,6 +73,53 @@ def _auth_client(tmp_path):
     )
     assert res.status_code == 200, res.text
     return client, {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
+def test_icp_queries_search_the_title_before_stacking_filters():
+    queries = build_icp_dork_queries(
+        ["Head of AI", "ML Lead"],
+        ["AI benchmarks"],
+        ["Legal", "Accounting"],
+        [],
+    )
+    assert queries[0] == 'site:linkedin.com/in/ "Head of AI"'
+    assert queries[1] == 'site:linkedin.com/in/ "ML Lead"'
+    assert all("Legal" not in q and "Accounting" not in q for q in queries)
+    assert queries[-1] == 'site:linkedin.com/in/ "Head of AI" "AI benchmarks"'
+
+
+def test_reader_markdown_parses_real_public_profiles_without_inventing_names():
+    markdown = """
+## [Dr. Ajay Singh - Associate Vice President and Head of AI @ HCLTech](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fajaysinghyadava&rut=abc)
+[Associate Vice President and Head of AI @ HCLTech. Location: Bengaluru.](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fajaysinghyadava)
+## [Joe Head - Head of AI | LinkedIn](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fjoehead1&rut=def)
+[Head of AI. Location: London.](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fjoehead1)
+"""
+    leads = _parse_ddg_reader_markdown(markdown, invent_missing_title=False)
+    assert len(leads) == 2
+    assert leads[0]["full_name"] == "Ajay Singh"
+    assert leads[0]["title"].startswith("Associate Vice President")
+    assert leads[0]["company_name"].startswith("HCLTech")
+    assert leads[0]["company_domain"] == "hcltech.com"
+    assert leads[0]["linkedin_url"] == "https://www.linkedin.com/in/ajaysinghyadava"
+    assert leads[0]["discovery_source"] == "duckduckgo_reader_linkedin"
+    assert leads[1]["full_name"] == "Joe Head"
+    assert leads[1]["company_domain"] == ""
+    assert leads[1]["last_name"] != "Leader"
+
+
+def test_missing_company_does_not_invent_a_domain():
+    parsed = parse_linkedin_dork_snippet(
+        title_text="Ada Lovelace - Head of AI | LinkedIn",
+        url="https://www.linkedin.com/in/ada-lovelace",
+        snippet_text="Works on AI systems.",
+        invent_missing_title=False,
+        fallback_location="",
+    )
+    assert parsed is not None
+    assert parsed["full_name"] == "Ada Lovelace"
+    assert parsed["company_domain"] == ""
+    assert parsed["location"] == ""
 
 
 def test_discover_people_for_icp_uses_mocked_spider_and_skips_fake_vps():
@@ -423,3 +475,82 @@ def test_run_campaign_discovery_with_spider_stub(tmp_path):
     prospects = list(store.list_prospects(campaign_id, limit=50))
     assert len(prospects) == 2
     assert {p.full_name for p in prospects} == {"Priya Rao", "Jonah Kim"}
+
+
+def test_find_buyers_starts_in_process_instead_of_the_tick_queue(monkeypatch):
+    """Live Find buyers must not wait on the engine queue, which stays full of ticks."""
+    from datetime import datetime, timedelta, timezone
+
+    from engine.core.types import Engagement
+    from engine.services import people_discovery as pd
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    spawned = {}
+
+    def fake_spawn(store, *, tenant_id, campaign_id, cap):
+        spawned["campaign_id"] = campaign_id
+        spawned["tenant_id"] = tenant_id
+        spawned["cap"] = cap
+
+    monkeypatch.setattr(pd, "_spawn_people_discovery", fake_spawn)
+
+    class MemStore:
+        def __init__(self):
+            self.eng = Engagement(
+                id="eng_find",
+                customer_name="Mercor",
+                offer="Hire",
+                icp_description="Heads of AI",
+                metadata={},
+            )
+
+        def get_engagement(self, campaign_id, tenant_id=None):
+            return self.eng if campaign_id == self.eng.id else None
+
+        def save_engagement(self, eng, tenant_id=None):
+            self.eng = eng
+
+    store = MemStore()
+    result = pd.kickoff_campaign_people_discovery(
+        store, tenant_id="ten_1", campaign_id="eng_find", cap=20
+    )
+    assert result["status"] == "queued"
+    assert spawned == {"campaign_id": "eng_find", "tenant_id": "ten_1", "cap": 20}
+    assert store.eng.metadata["people_discovery"]["status"] == "queued"
+
+    # A fresh running job is not started twice.
+    store.eng = store.eng.__class__(
+        **{
+            **store.eng.__dict__,
+            "metadata": {
+                "people_discovery": {
+                    "status": "running",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "message": "Finding buyers from your ICP…",
+                }
+            },
+        }
+    )
+    spawned.clear()
+    again = pd.kickoff_campaign_people_discovery(
+        store, tenant_id="ten_1", campaign_id="eng_find", cap=20
+    )
+    assert again["status"] == "running"
+    assert spawned == {}
+
+    # A job stuck for longer than the fresh window can be started again.
+    store.eng = store.eng.__class__(
+        **{
+            **store.eng.__dict__,
+            "metadata": {
+                "people_discovery": {
+                    "status": "running",
+                    "updated_at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+                }
+            },
+        }
+    )
+    pd.kickoff_campaign_people_discovery(
+        store, tenant_id="ten_1", campaign_id="eng_find", cap=20
+    )
+    assert spawned["campaign_id"] == "eng_find"

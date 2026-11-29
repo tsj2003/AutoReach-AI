@@ -20,12 +20,27 @@ const SIGNAL_CATALOG = [
 ];
 
 const DEFAULT_SEQUENCE = [
-  { step: 1, kind: "visitProfile", label: "Day 0 · Visit LinkedIn Profile", delay: "Day 0" },
-  { step: 2, kind: "likePosts", label: "Day 1 · Like Recent LinkedIn Post", delay: "Day 1" },
-  { step: 3, kind: "invitationNote", label: "Day 1 · Send Connection Request with Signal Note", delay: "Day 1" },
-  { step: 4, kind: "message", label: "Day 3 · Signal-First LinkedIn DM", delay: "Day 3" },
-  { step: 5, kind: "email", label: "Day 4 · Personalized Cold Email Fallback", delay: "Day 4" },
+  { step: 1, kind: "email", label: "Day 0 · Personalized email", delay: "Day 0" },
 ];
+
+function emailOnlySequence(steps) {
+  const rows = (Array.isArray(steps) ? steps : []).filter((s) => {
+    const kind = String(s.kind || s.type || "").toLowerCase().replace(/[-_\s]/g, "");
+    const channel = String(s.channel || "").toLowerCase();
+    if (channel === "linkedin" || kind.startsWith("linkedin")) return false;
+    if (["visitprofile", "likeposts", "invitation", "invitationnote", "message", "voicemessage"].includes(kind)) {
+      return false;
+    }
+    return channel === "email" || kind === "email" || kind === "";
+  });
+  if (!rows.length) return DEFAULT_SEQUENCE;
+  return rows.map((s, i) => ({
+    step: i + 1,
+    kind: "email",
+    label: s.label && !/linkedin|visit|invite|connection/i.test(s.label) ? s.label : `Day ${i} · Email`,
+    delay: s.delay || (s.delay_days != null ? `Day ${s.delay_days}` : "Day 0"),
+  }));
+}
 
 export default function OnboardingWizard({ onComplete, onSkip }) {
   const initialWebsite = (() => {
@@ -130,14 +145,11 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
           : Array.isArray(res.competitors)
             ? res.competitors
             : [];
-      const seq = Array.isArray(res.multichannel_sequence) && res.multichannel_sequence.length
-        ? res.multichannel_sequence.map((s, i) => ({
-            step: s.step || i + 1,
-            kind: s.type || s.kind || `step-${i + 1}`,
-            label: s.label || `${s.type || "step"}`,
-            delay: s.delay_days != null ? `Day ${s.delay_days}` : "",
-          }))
-        : DEFAULT_SEQUENCE;
+      const seq = emailOnlySequence(
+        Array.isArray(res.multichannel_sequence) && res.multichannel_sequence.length
+          ? res.multichannel_sequence
+          : DEFAULT_SEQUENCE
+      );
       const selected = [
         ...recommended.map((s) => String(s.type || s.key || "").toUpperCase()),
         ...eventDefaults
@@ -209,7 +221,7 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
         target_locations: draft.target_locations,
         search_keywords: draft.search_keywords,
         source_website: websiteUrl,
-        sequence: draft.sequence || DEFAULT_SEQUENCE,
+        sequence: emailOnlySequence(draft.sequence || DEFAULT_SEQUENCE),
         signal_variables: (draft.search_keywords || []).slice(0, 10).map((k) => ({
           type: "SEARCH_KEYWORD",
           value: `"${String(k).replace(/^"|"$/g, "")}"`,
@@ -454,7 +466,7 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
                 )}
                 {draft.search_keywords.length === 0 && draft.status !== "low_evidence" && (
                   <div style={{ fontSize: 12, color: "#888", marginBottom: 8 }}>
-                    No LinkedIn keywords extracted from the page. Toggle event signals below, or add a blurb and re-analyze.
+                    No keywords extracted from the page. Toggle event signals below, or add a blurb and re-analyze.
                   </div>
                 )}
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -489,7 +501,7 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
               <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 12, marginBottom: 16 }}>
                 <div style={{ border: "var(--gb-hairline)", padding: 12 }}>
                   <div style={{ fontFamily: "var(--gb-font-mono)", fontSize: 10.5, fontWeight: 600, marginBottom: 6 }}>
-                    COORDINATED MULTICHANNEL SEQUENCE
+                    EMAIL SEQUENCE
                   </div>
                   {(draft.sequence || DEFAULT_SEQUENCE).map((s) => (
                     <div key={s.step} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, padding: "3px 0", borderBottom: "1px dashed #EEE" }}>

@@ -157,8 +157,10 @@ def test_rich_marketing_site_extracts_pitch_not_saas_exec_pack():
     assert "LOOKALIKE" not in rec_types
     assert payload["ignored_companies"] == payload["competitors"]
     assert payload["multichannel_sequence"]
-    assert payload["multichannel_sequence"][0]["type"] == "visitProfile"
-    assert len(payload["multichannel_sequence"]) == 5
+    assert payload["multichannel_sequence"][0]["type"] == "email"
+    assert payload["multichannel_sequence"][0]["channel"] == "email"
+    assert len(payload["multichannel_sequence"]) == 1
+    assert all(step.get("channel") != "linkedin" for step in payload["multichannel_sequence"])
     # Gojiberry UI defaults are separate from website-derived signals
     event_enabled = {
         s["type"]: s["enabled"] for s in payload["event_signal_defaults"]

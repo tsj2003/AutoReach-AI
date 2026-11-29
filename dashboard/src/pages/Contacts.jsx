@@ -22,77 +22,6 @@ const WATERFALL_PROVIDERS = [
   { id: "dns_mx", name: "DNS MX + SMTP Handshake", tier: "Final Guard · Zero-Bounce", latency: "95ms" },
 ];
 
-const FALLBACK_DIRECTORY_LEADS = [
-  {
-    id: "dir_liam_chen",
-    full_name: "Liam Chen",
-    title: "Head of Sales",
-    company: "Veloce Cloud",
-    company_domain: "velocecloud.io",
-    industry: "B2B SaaS",
-    company_size: "51-200",
-    location: "San Francisco, CA",
-    tech_stack: ["HubSpot", "Salesforce", "Segment"],
-    signal: "HIRING + LIKED COMPETITOR POST",
-    scoring: 47,
-    intent_scoring: 45,
-    total_scoring: 92,
-    email: "liam.chen@velocecloud.io",
-    phone: "+1 (415) 890-4412",
-  },
-  {
-    id: "dir_emma_thompson",
-    full_name: "Emma Thompson",
-    title: "Marketing Director",
-    company: "Arcline AI",
-    company_domain: "arcline.ai",
-    industry: "AI Infrastructure",
-    company_size: "11-50",
-    location: "New York, NY",
-    tech_stack: ["Pipedrive", "Intercom", "AWS"],
-    signal: "RECENT_FUNDING_EVENT ($14M Series A)",
-    scoring: 44,
-    intent_scoring: 41,
-    total_scoring: 85,
-    email: "emma@arcline.ai",
-    phone: "+1 (917) 622-1890",
-  },
-  {
-    id: "dir_noah_patel",
-    full_name: "Noah Patel",
-    title: "VP of Revenue",
-    company: "LatticeFlow",
-    company_domain: "latticeflow.com",
-    industry: "FinTech",
-    company_size: "201-500",
-    location: "London, UK",
-    tech_stack: ["Salesforce", "Snowflake", "Slack"],
-    signal: "WEBSITE_VISITOR (Visited /pricing 3x)",
-    scoring: 48,
-    intent_scoring: 47,
-    total_scoring: 95,
-    email: "noah.patel@latticeflow.com",
-    phone: "+44 20 7946 0921",
-  },
-  {
-    id: "dir_sophia_martinez",
-    full_name: "Sophia Martinez",
-    title: "Founder & CEO",
-    company: "Kinetix GTM",
-    company_domain: "kinetixgtm.com",
-    industry: "Revenue Operations",
-    company_size: "11-50",
-    location: "Austin, TX",
-    tech_stack: ["Attio", "Clay", "Stripe"],
-    signal: "SEARCH_KEYWORD (Outbound AI)",
-    scoring: 46,
-    intent_scoring: 43,
-    total_scoring: 89,
-    email: "sophia@kinetixgtm.com",
-    phone: "+1 (512) 481-7731",
-  },
-];
-
 export default function Contacts() {
   const { id } = useParams();
   const [activeTab, setActiveTab] = useState("contacts"); // "contacts" | "directory"
@@ -161,9 +90,14 @@ export default function Contacts() {
   useEffect(() => loadPage(null), [id]);
 
   const discoveryStatus = discovery?.status || "";
+  const discoveryUpdatedAt = Date.parse(discovery?.updated_at || "");
+  const discoveryStale =
+    Number.isFinite(discoveryUpdatedAt) && Date.now() - discoveryUpdatedAt > 3 * 60 * 1000;
   const discoveryBusy =
     finding ||
-    (!discoveryTimedOut && (discoveryStatus === "queued" || discoveryStatus === "running"));
+    (!discoveryTimedOut &&
+      !discoveryStale &&
+      (discoveryStatus === "queued" || discoveryStatus === "running"));
   const waitingForAutoLeads =
     discoveryBusy ||
     ((summary?.total ?? rows.length) === 0 &&
@@ -182,7 +116,7 @@ export default function Contacts() {
     const stop = setTimeout(() => {
       clearInterval(timer);
       setDiscoveryTimedOut(true);
-    }, 120000);
+    }, 240000);
     return () => {
       clearInterval(timer);
       clearTimeout(stop);
@@ -427,9 +361,9 @@ export default function Contacts() {
               Finding buyers from your ICP (job titles, keywords, industry)… the list fills in here. CSV is not required.
             </div>
           )}
-          {discoveryTimedOut && !discoveryBusy && (summary?.total ?? rows.length) === 0 && (
+          {(discoveryTimedOut || discoveryStale) && !discoveryBusy && discoveryStatus !== "complete" && (
             <div className="notice" style={{ marginBottom: 14, background: "#FFF6E8", border: "1px solid #E8C48A" }}>
-              Buyer search is still running on the worker, or it stalled. Click Find buyers from ICP to try again — CSV is not required.
+              Buyer search stalled before it could finish. Click Find buyers from ICP to try again. CSV is not required.
             </div>
           )}
           {(discoveryStatus === "empty" || discoveryStatus === "needs_icp") && rows.length === 0 && !discoveryBusy && (

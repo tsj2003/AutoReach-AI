@@ -34,8 +34,8 @@ For each prospect we count their `email.sent` + `linkedin.sent` events:
     sent_count >= 1  → if a next step exists AND the per-step delay has
                        elapsed since the last send → send it
 A prospect whose status is replied / booked / unsubscribed is skipped — their
-sequence is over. LinkedIn steps require a Voyager seat + `linkedin_url`;
-email steps require an email address.
+sequence is over. Phase one does not schedule LinkedIn steps, even when a
+Voyager seat row exists. Email steps require an email address.
 
 Personalization (Phase 3 step 6) applies per step, unchanged.
 
@@ -105,30 +105,49 @@ def step_is_linkedin(step: dict) -> bool:
     return channel == "linkedin" or kind in _LINKEDIN_STEP_TYPES or kind.startswith("linkedin")
 
 
+def step_is_paused_hold(step: dict) -> bool:
+    """Marker saved when a sequence had only LinkedIn steps."""
+    kind = _step_kind(step).lower().replace("-", "").replace("_", "")
+    channel = str(step.get("channel") or "").strip().lower()
+    return channel == "paused" or kind == "paused"
+
+
 def effective_sequence(
     sequence: list[dict],
     *,
     has_linkedin_seat: bool,
 ) -> tuple[list[dict], list[str]]:
-    """Collapse LinkedIn-first sequences to email when no Voyager seat exists.
+    """Phase one sends email steps only.
 
-    Observation (Gojiberry ``skipInvitationAfterDays``): pending LinkedIn steps
-    are skipped and only email steps run. Inference: with no seat connected,
-    skip immediately instead of a silent no-op.
+    LinkedIn steps are skipped even when ``has_linkedin_seat`` is true. The
+    flag stays in the signature so callers do not change. A LinkedIn-only
+    sequence returns no steps — the planner must not invent an email send
+    in place of those steps.
     """
+    _ = has_linkedin_seat
     notes: list[str] = []
     seq = [dict(s) for s in sequence if isinstance(s, dict)]
     if not seq:
         return seq, notes
-    if has_linkedin_seat:
-        return seq, notes
-    had_linkedin = any(step_is_linkedin(s) for s in seq)
-    email_steps = [s for s in seq if not step_is_linkedin(s)]
-    if had_linkedin:
-        notes.append("skipped_linkedin_no_seat")
+    had_linkedin = False
+    had_hold = False
+    email_steps: list[dict] = []
+    for step in seq:
+        if step_is_linkedin(step):
+            had_linkedin = True
+            continue
+        if step_is_paused_hold(step):
+            had_hold = True
+            continue
+        email_steps.append(step)
+    if had_linkedin or had_hold:
+        notes.append("linkedin_paused_phase_one")
     if not email_steps:
-        notes.append("synthesized_email_fallback")
-        return [{"type": "email", "channel": "email", "wait_days": 0}], notes
+        if had_linkedin or had_hold:
+            notes.append("linkedin_only_needs_email_step")
+        return [], notes
+    if not had_linkedin:
+        return email_steps, notes
     first = dict(email_steps[0])
     first["wait_days"] = 0
     first["delay_days"] = 0
@@ -194,12 +213,9 @@ class OutboundAgentV1:
         store = getattr(context, "_store", None)
         if store is not None and hasattr(store, "get_engagement_tenant_id"):
             tenant_id = store.get_engagement_tenant_id(engagement.id)
+        # Phase one never schedules LinkedIn, including when a seat row exists.
         has_li_seat = False
-        if tenant_id:
-            from engine.dispatch.linkedin import tenant_has_linkedin_seat
-
-            has_li_seat = tenant_has_linkedin_seat(store, tenant_id)
-        sequence, seq_notes = effective_sequence(raw_sequence, has_linkedin_seat=has_li_seat)
+        sequence, seq_notes = effective_sequence(raw_sequence, has_linkedin_seat=False)
         if seq_notes:
             logger.info(
                 "full-cycle sequence fallback engagement=%s notes=%s",

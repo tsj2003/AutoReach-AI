@@ -76,10 +76,40 @@ def test_pairing_and_connect_by_token(client: TestClient):
 
     reused = client.post(
         "/api/linkedin/connect-by-token",
-        json={"token": token, "li_at": "AQEDAR_fake_cookie_value"},
+        json={"token": token, "li_at": "AQEDAR_fake_cookie_value", "jsession_id": '"ajax:123"'},
     )
     assert reused.status_code in (401, 409)
 
     seats = client.get("/api/linkedin/seats", headers=headers)
     assert seats.status_code == 200
     assert seats.json()["count"] >= 1
+
+
+def test_connect_requires_real_jsession_and_live_session(client: TestClient):
+    headers = _auth(client)
+    missing = client.post(
+        "/api/linkedin/connect",
+        headers=headers,
+        json={"li_at": "AQEDAR_fake_cookie_value", "jsession_id": "", "seat_name": "Founder"},
+    )
+    assert missing.status_code == 400
+    assert "JSESSIONID" in missing.text
+
+    rejected = {
+        "ok": True,
+        "authenticated": False,
+        "http_status": 401,
+        "mode": "live_voyager_fallback",
+        "public_id": "linkedin-seat",
+        "full_name": "Connected Seat",
+    }
+    with patch("cockpit.api.linkedin.LinkedInProvider.validate_session_sync", return_value=rejected):
+        res = client.post(
+            "/api/linkedin/connect",
+            headers=headers,
+            json={"li_at": "AQEDAR_fake_cookie_value", "jsession_id": '"ajax:999"', "seat_name": "Founder"},
+        )
+    assert res.status_code == 401
+    assert "rejected this session" in res.text
+    seats = client.get("/api/linkedin/seats", headers=headers)
+    assert seats.json()["count"] == 0

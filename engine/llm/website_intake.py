@@ -1,7 +1,7 @@
 """Website → campaign config intake — the "3-minute setup" + Gojiberry Full-Cycle Agent Wizard.
 
 Paste a URL; we read the site and draft the whole campaign scaffold (offer, ICP,
-client cure, allowed intent signals, multichannel Email + LinkedIn sequence,
+client cure, allowed intent signals, and an email sequence (LinkedIn steps are deferred),
 18 Gojiberry AI prompt templates, and live company intelligence) for the operator
 to review and edit.
 """
@@ -36,46 +36,10 @@ _DEFAULT_BODY = (
 _DEFAULT_MULTICHANNEL_SEQUENCE = [
     {
         "step": 1,
-        "type": "visitProfile",
-        "channel": "linkedin",
-        "delay_days": 0,
-        "label": "Day 0 · Visit LinkedIn Profile",
-        "message_mode": "ai",
-        "template_key": "",
-    },
-    {
-        "step": 2,
-        "type": "likePosts",
-        "channel": "linkedin",
-        "delay_days": 1,
-        "label": "Day 1 · Like Recent LinkedIn Post",
-        "message_mode": "ai",
-        "template_key": "",
-    },
-    {
-        "step": 3,
-        "type": "invitationNote",
-        "channel": "linkedin",
-        "delay_days": 1,
-        "label": "Day 1 · Send Connection Request with Signal Note",
-        "message_mode": "ai",
-        "template_key": "connection_note",
-    },
-    {
-        "step": 4,
-        "type": "message",
-        "channel": "linkedin",
-        "delay_days": 3,
-        "label": "Day 3 · Signal-First LinkedIn DM",
-        "message_mode": "ai",
-        "template_key": "signal_first_icebreaker",
-    },
-    {
-        "step": 5,
         "type": "email",
         "channel": "email",
-        "delay_days": 4,
-        "label": "Day 4 · Personalized Cold Email Fallback",
+        "delay_days": 0,
+        "label": "Day 0 · Personalized email",
         "message_mode": "ai",
         "template_key": "problem_value_hook",
         "subject_template": _DEFAULT_SUBJECT,
@@ -138,7 +102,12 @@ class WebsiteIntake:
         comp_types = list(self.target_company_types)
         rec_signals = list(self.recommended_signals)
         keywords = list(self.search_keywords)
-        seq = list(self.multichannel_sequence) if self.multichannel_sequence else list(_DEFAULT_MULTICHANNEL_SEQUENCE)
+        raw_seq = list(self.multichannel_sequence) if self.multichannel_sequence else list(_DEFAULT_MULTICHANNEL_SEQUENCE)
+        from engine.agents.outbound_agent import step_is_linkedin
+
+        seq = [step for step in raw_seq if isinstance(step, dict) and not step_is_linkedin(step)]
+        if not seq:
+            seq = list(_DEFAULT_MULTICHANNEL_SEQUENCE)
         templates = list(self.prompt_templates) if self.prompt_templates else list_prompt_templates()
         status = self.status or ("low_evidence" if not titles else "ok")
         pains_text = self.pains or "; ".join(pains)

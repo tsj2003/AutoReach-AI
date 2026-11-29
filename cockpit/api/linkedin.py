@@ -196,6 +196,15 @@ def _persist_linkedin_seat(
         proxy_url=proxy_url,
     )
     session_info = provider.validate_session_sync()
+    if not session_info.get("authenticated"):
+        http_status = session_info.get("http_status") or "error"
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                f"LinkedIn rejected this session (HTTP {http_status}). "
+                "Stay signed in, then connect again with both li_at and JSESSIONID."
+            ),
+        )
 
     li_at_encrypted = _encrypt_cookie(li_at_clean)
     jsession_encrypted = _encrypt_cookie(jsession_clean)
@@ -414,9 +423,13 @@ def connect_linkedin_seat(
 
     li_at_clean = req.li_at.strip().strip('"').strip("'")
     jsession_clean = strip_jsessionid_quotes(req.jsession_id)
-    if li_at_clean and not jsession_clean:
-        digest = hashlib.sha1(li_at_clean.encode("utf-8")).hexdigest()[:16]
-        jsession_clean = f"ajax:{int(digest, 16) % (10**19)}"
+    if not li_at_clean:
+        raise HTTPException(status_code=400, detail="li_at cookie is required")
+    if not jsession_clean:
+        raise HTTPException(
+            status_code=400,
+            detail="JSESSIONID is required. Copy it from DevTools, or use the Chrome extension while signed in to LinkedIn.",
+        )
 
     return _persist_linkedin_seat(
         store=store,
@@ -700,11 +713,13 @@ def connect_linkedin_by_token(
 
     li_at_clean = req.li_at.strip().strip('"').strip("'")
     jsession_clean = strip_jsessionid_quotes(req.jsession_id)
-    if li_at_clean and not jsession_clean:
-        digest = hashlib.sha1(li_at_clean.encode("utf-8")).hexdigest()[:16]
-        jsession_clean = f"ajax:{int(digest, 16) % (10**19)}"
     if not li_at_clean:
         raise HTTPException(status_code=400, detail="li_at cookie is required")
+    if not jsession_clean:
+        raise HTTPException(
+            status_code=400,
+            detail="JSESSIONID cookie was not found. Open linkedin.com, sign in, then connect again.",
+        )
 
     persisted = _persist_linkedin_seat(
         store=store,

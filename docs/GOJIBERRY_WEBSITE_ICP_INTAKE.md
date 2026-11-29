@@ -71,13 +71,7 @@ invitation + likePostsBeforeInvitation (delay 2)
 
 ICP does not change the step types. `generateAiCampaign` only fills follow-up copy. F5e (18 prompt shortcuts in `chunk-IKMU54LD.js`) is a template palette, not the sequence.
 
-**Inference:** Attainly ships a compact 5-step warmup equivalent of `likePostsBeforeInvitation` + invite + DM + email:
-
-1. visitProfile (Day 0)
-2. likePosts (Day 1)
-3. invitationNote (Day 1)
-4. message (Day 3)
-5. email (Day 4)
+**Inference:** Phase one ships email only. The Gojiberry visit / like / invite / DM warmup is deferred to a later phase. The website intake default sequence is one email step.
 
 Funding/hiring are **off**. Activity + recent job-change UI defaults are **on**. Sequence is not derived from the website.
 

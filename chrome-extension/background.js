@@ -40,6 +40,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       });
       return;
     }
+    if (!cookies.jsession_id) {
+      sendResponse({
+        ok: false,
+        error:
+          "No LinkedIn JSESSIONID cookie. Open linkedin.com, refresh the feed while signed in, then connect again.",
+      });
+      return;
+    }
     const res = await fetch(`${apiBase}/api/linkedin/connect-by-token`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

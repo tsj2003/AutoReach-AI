@@ -12,7 +12,7 @@ import {
  * Gojiberry-style LinkedIn seat: Voyager session (extension or cookie paste).
  * This is what enables visit / like / comment / connection request / DM.
  */
-export default function LinkedIn() {
+function LinkedInSeatPage() {
   const [seats, setSeats] = useState([]);
   const [liTab, setLiTab] = useState("extension");
   const [pairing, setPairing] = useState(null);
@@ -214,6 +214,7 @@ export default function LinkedIn() {
                 value={liForm.jsession_id}
                 onChange={(e) => setLiForm({ ...liForm, jsession_id: e.target.value })}
                 placeholder={'"ajax:…"'}
+                required
                 style={{ fontFamily: "var(--gb-font-mono)" }}
               />
             </label>
@@ -286,6 +287,28 @@ export default function LinkedIn() {
             </tbody>
           </table>
         )}
+      </div>
+    </div>
+  );
+}
+
+/** Phase one is email-only. Seat connect stays in this file for a later phase. */
+export default function LinkedIn() {
+  return (
+    <div className="card" style={{ maxWidth: 560, margin: "48px auto", padding: 28 }}>
+      <h1 style={{ fontSize: 22, marginBottom: 8 }}>LinkedIn is paused</h1>
+      <p className="muted" style={{ lineHeight: 1.5 }}>
+        Phase one sends email only. Profile visits, connection requests, and LinkedIn
+        messages are not available. Add an email step on the campaign. Nothing is sent
+        on LinkedIn.
+      </p>
+      <div style={{ marginTop: 20, display: "flex", gap: 10 }}>
+        <Link className="btn primary" to="/campaigns">
+          Go to Campaigns
+        </Link>
+        <Link className="btn" to="/operations/mailboxes">
+          Mailboxes
+        </Link>
       </div>
     </div>
   );

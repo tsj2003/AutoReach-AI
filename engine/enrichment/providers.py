@@ -665,13 +665,383 @@ class InHousePhoneOsintProvider:
         )
 
 
+def _usable_provider_email(value: Any) -> str:
+    """Keep a real inbox. Masked previews and empty strings stay empty."""
+    if isinstance(value, dict):
+        value = value.get("email") or value.get("value") or ""
+    email = str(value or "").strip().lower()
+    if "@" not in email or "*" in email or email.startswith("@"):
+        return ""
+    local, _, domain = email.partition("@")
+    if not local or "." not in domain:
+        return ""
+    return email
+
+
+class ApolloProvider:
+    """Apollo people match. Sends name + domain or LinkedIn URL. Saves an email only when Apollo returns one."""
+
+    provider_id = "apollo"
+    _URL = "https://api.apollo.io/api/v1/people/match"
+
+    def __init__(self, *, api_key: str | None = None, http_post=None) -> None:
+        import os
+
+        self._api_key = (api_key if api_key is not None else os.getenv("APOLLO_API_KEY", "")).strip()
+        self._http_post = http_post
+
+    def capabilities(self) -> EnrichmentCapabilities:
+        return EnrichmentCapabilities(
+            provider_id=self.provider_id,
+            label="Apollo.io",
+            supports_person=True,
+            supports_company=True,
+            supports_email_verify=True,
+            configured=bool(self._api_key),
+            cost_micro_usd=8000,
+        )
+
+    def health(self) -> dict[str, Any]:
+        return {"status": "configured" if self._api_key else "not_configured", "configured": bool(self._api_key)}
+
+    def enrich(self, request: EnrichmentRequest) -> EnrichmentProviderResult:
+        start = time.monotonic()
+        if not self._api_key:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                verification_status=VerificationStatus.NOT_CONFIGURED,
+                error="NOT_CONFIGURED — set APOLLO_API_KEY",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        first, last = _split_name(request.full_name)
+        domain = (request.company_domain or "").strip().lower()
+        linkedin = (request.linkedin_url or "").strip()
+        if not domain and not linkedin:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                error="company_domain or linkedin_url required for Apollo",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        params = {
+            "first_name": first,
+            "last_name": last,
+            "name": request.full_name or "",
+            "domain": domain,
+            "linkedin_url": linkedin,
+            "reveal_personal_emails": "false",
+            "reveal_phone_number": "false",
+        }
+        params = {k: v for k, v in params.items() if v}
+        try:
+            data = self._post(params)
+        except Exception as exc:
+            status = VerificationStatus.REJECTED if any(code in str(exc) for code in ("401", "403")) else VerificationStatus.UNKNOWN
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                verification_status=status,
+                error=str(exc)[:300],
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        person = data.get("person") if isinstance(data, dict) else None
+        if not isinstance(person, dict):
+            person = {}
+        confidence_label = str(data.get("match_confidence") or person.get("match_confidence") or "").lower()
+        email = _usable_provider_email(person.get("email"))
+        if confidence_label == "none" or not email:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                error="no email match returned",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        return EnrichmentProviderResult(
+            provider_id=self.provider_id,
+            success=True,
+            fields={"email": email, "company_domain": domain},
+            verification_status=VerificationStatus.FOUND,
+            confidence=0.9 if confidence_label in ("", "high") else 0.7,
+            cost_micro_usd=8000,
+            latency_ms=int((time.monotonic() - start) * 1000),
+            provenance={"provider": "apollo", "match_confidence": confidence_label or "unspecified"},
+        )
+
+    def _post(self, params: dict[str, str]) -> dict[str, Any]:
+        headers = {"x-api-key": self._api_key, "Content-Type": "application/json", "Cache-Control": "no-cache"}
+        if self._http_post is not None:
+            return self._http_post(self._URL, params, headers)
+        import httpx
+
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(self._URL, params=params, headers=headers)
+            if resp.status_code in (401, 403):
+                raise RuntimeError(f"apollo {resp.status_code} unauthorized")
+            resp.raise_for_status()
+            return resp.json()
+
+
+class ProspeoProvider:
+    """Prospeo enrich-person. only_verified_email so a credit is used when a verified inbox comes back."""
+
+    provider_id = "prospeo"
+    _URL = "https://api.prospeo.io/enrich-person"
+
+    def __init__(self, *, api_key: str | None = None, http_post=None) -> None:
+        import os
+
+        self._api_key = (api_key if api_key is not None else os.getenv("PROSPEO_API_KEY", "")).strip()
+        self._http_post = http_post
+
+    def capabilities(self) -> EnrichmentCapabilities:
+        return EnrichmentCapabilities(
+            provider_id=self.provider_id,
+            label="Prospeo",
+            supports_person=True,
+            supports_company=True,
+            supports_email_verify=True,
+            configured=bool(self._api_key),
+            cost_micro_usd=8000,
+        )
+
+    def health(self) -> dict[str, Any]:
+        return {"status": "configured" if self._api_key else "not_configured", "configured": bool(self._api_key)}
+
+    def enrich(self, request: EnrichmentRequest) -> EnrichmentProviderResult:
+        start = time.monotonic()
+        if not self._api_key:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                verification_status=VerificationStatus.NOT_CONFIGURED,
+                error="NOT_CONFIGURED — set PROSPEO_API_KEY",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        first, last = _split_name(request.full_name)
+        domain = (request.company_domain or "").strip().lower()
+        linkedin = (request.linkedin_url or "").strip()
+        data: dict[str, str] = {}
+        if first:
+            data["first_name"] = first
+        if last:
+            data["last_name"] = last
+        if request.full_name:
+            data["full_name"] = request.full_name
+        if domain:
+            data["company_website"] = domain
+        if linkedin:
+            data["linkedin_url"] = linkedin
+        if not data.get("linkedin_url") and not (data.get("first_name") and data.get("company_website")):
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                error="Prospeo needs a LinkedIn URL, or a name plus company domain",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        body = {"only_verified_email": True, "enrich_mobile": False, "data": data}
+        try:
+            payload = self._post(body)
+        except Exception as exc:
+            status = VerificationStatus.REJECTED if any(code in str(exc) for code in ("401", "403")) else VerificationStatus.UNKNOWN
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                verification_status=status,
+                error=str(exc)[:300],
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        person = payload.get("person") if isinstance(payload, dict) else None
+        if not isinstance(person, dict):
+            person = (payload.get("response") or {}) if isinstance(payload, dict) else {}
+            if not isinstance(person, dict):
+                person = {}
+        email = _usable_provider_email((person.get("email") if isinstance(person, dict) else "") or "")
+        if not email:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                error="no verified email returned",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        return EnrichmentProviderResult(
+            provider_id=self.provider_id,
+            success=True,
+            fields={"email": email, "company_domain": domain},
+            verification_status=VerificationStatus.VERIFIED,
+            confidence=0.95,
+            cost_micro_usd=8000,
+            latency_ms=int((time.monotonic() - start) * 1000),
+            provenance={"provider": "prospeo"},
+        )
+
+    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+        headers = {"X-KEY": self._api_key, "Content-Type": "application/json"}
+        if self._http_post is not None:
+            return self._http_post(self._URL, body, headers)
+        import httpx
+
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(self._URL, json=body, headers=headers)
+            if resp.status_code in (401, 403):
+                raise RuntimeError(f"prospeo {resp.status_code} unauthorized")
+            resp.raise_for_status()
+            return resp.json()
+
+
+class ZoomInfoProvider:
+    """ZoomInfo contact enrich via client-credentials. Needs ZOOMINFO_CLIENT_ID and ZOOMINFO_CLIENT_SECRET."""
+
+    provider_id = "zoominfo"
+    _TOKEN_URL = "https://api.zoominfo.com/gtm/oauth/v1/token"
+    _ENRICH_URL = "https://api.zoominfo.com/gtm/data/v1/contacts/enrich"
+
+    def __init__(self, *, client_id: str | None = None, client_secret: str | None = None, http_post=None) -> None:
+        import os
+
+        self._client_id = (client_id if client_id is not None else os.getenv("ZOOMINFO_CLIENT_ID", "")).strip()
+        self._client_secret = (client_secret if client_secret is not None else os.getenv("ZOOMINFO_CLIENT_SECRET", "")).strip()
+        self._http_post = http_post
+
+    def capabilities(self) -> EnrichmentCapabilities:
+        return EnrichmentCapabilities(
+            provider_id=self.provider_id,
+            label="ZoomInfo",
+            supports_person=True,
+            supports_company=True,
+            supports_email_verify=True,
+            configured=bool(self._client_id and self._client_secret),
+            cost_micro_usd=15000,
+        )
+
+    def health(self) -> dict[str, Any]:
+        configured = bool(self._client_id and self._client_secret)
+        return {"status": "configured" if configured else "not_configured", "configured": configured}
+
+    def enrich(self, request: EnrichmentRequest) -> EnrichmentProviderResult:
+        start = time.monotonic()
+        if not (self._client_id and self._client_secret):
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                verification_status=VerificationStatus.NOT_CONFIGURED,
+                error="NOT_CONFIGURED — set ZOOMINFO_CLIENT_ID and ZOOMINFO_CLIENT_SECRET",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        first, last = _split_name(request.full_name)
+        if not first or not last or not (request.company_domain or request.company_name):
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                error="ZoomInfo needs a first name, last name, and company",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        try:
+            token = self._token()
+            payload = self._enrich(token, first, last, request)
+        except Exception as exc:
+            status = VerificationStatus.REJECTED if any(code in str(exc) for code in ("401", "403")) else VerificationStatus.UNKNOWN
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                verification_status=status,
+                error=str(exc)[:300],
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        email = _usable_provider_email(_first_email_in(payload))
+        if not email:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id,
+                success=False,
+                error="no email match returned",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        return EnrichmentProviderResult(
+            provider_id=self.provider_id,
+            success=True,
+            fields={"email": email, "company_domain": request.company_domain or ""},
+            verification_status=VerificationStatus.FOUND,
+            confidence=0.9,
+            cost_micro_usd=15000,
+            latency_ms=int((time.monotonic() - start) * 1000),
+            provenance={"provider": "zoominfo"},
+        )
+
+    def _token(self) -> str:
+        if self._http_post is not None:
+            data = self._http_post(self._TOKEN_URL, {"grant_type": "client_credentials", "scope": "api:data:contact"}, {"Authorization": "Basic"})
+            return str(data.get("access_token") or "")
+        import base64
+        import httpx
+
+        basic = base64.b64encode(f"{self._client_id}:{self._client_secret}".encode()).decode()
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                self._TOKEN_URL,
+                data={"grant_type": "client_credentials", "scope": "api:data:contact"},
+                headers={"Authorization": f"Basic {basic}", "Accept": "application/json"},
+            )
+            if resp.status_code in (401, 403):
+                raise RuntimeError(f"zoominfo {resp.status_code} unauthorized")
+            resp.raise_for_status()
+            token = str((resp.json() or {}).get("access_token") or "")
+        if not token:
+            raise RuntimeError("zoominfo token response had no access_token")
+        return token
+
+    def _enrich(self, token: str, first: str, last: str, request: EnrichmentRequest) -> dict[str, Any]:
+        body = {
+            "data": {
+                "type": "contactEnrich",
+                "attributes": {
+                    "outputFields": ["email"],
+                    "requiredFields": ["email"],
+                    "matchPersonInput": [{
+                        "firstName": first,
+                        "lastName": last,
+                        "companyName": request.company_name or "",
+                        "companyWebsite": request.company_domain or "",
+                    }],
+                },
+            }
+        }
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/vnd.api+json", "Accept": "application/vnd.api+json"}
+        if self._http_post is not None:
+            return self._http_post(self._ENRICH_URL, body, headers)
+        import httpx
+
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(self._ENRICH_URL, json=body, headers=headers)
+            if resp.status_code in (401, 403):
+                raise RuntimeError(f"zoominfo {resp.status_code} unauthorized")
+            resp.raise_for_status()
+            return resp.json()
+
+
+def _first_email_in(payload: Any) -> str:
+    if isinstance(payload, dict):
+        if "email" in payload and not isinstance(payload["email"], (dict, list)):
+            return str(payload["email"])
+        for value in payload.values():
+            found = _first_email_in(value)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _first_email_in(item)
+            if found:
+                return found
+    return ""
+
+
 def build_default_providers() -> list[Any]:
-    """Return the 15-provider Gojiberry/AutoReach waterfall catalog."""
+    """Return the waterfall catalog. ZoomInfo is optional and stays unconfigured without credentials."""
     return [
         ProfileDataProvider(),
         HunterProvider(),
-        LicensedHttpEnrichmentProvider("apollo", "Apollo.io", "APOLLO_API_KEY", "https://api.apollo.io/v1/people/match"),
-        LicensedHttpEnrichmentProvider("prospeo", "Prospeo", "PROSPEO_API_KEY", "https://api.prospeo.io/email-finder"),
+        ApolloProvider(),
+        ProspeoProvider(),
+        ZoomInfoProvider(),
         LicensedHttpEnrichmentProvider("dropcontact", "Dropcontact", "DROPCONTACT_API_KEY", "https://api.dropcontact.io/batch"),
         LicensedHttpEnrichmentProvider("findymail", "Findymail", "FINDYMAIL_API_KEY", "https://app.findymail.com/api/search/name"),
         LicensedHttpEnrichmentProvider("clearbit", "Clearbit", "CLEARBIT_API_KEY", "https://person.clearbit.com/v2/combined/find"),

@@ -20,7 +20,7 @@ export default function OperationsOnboarding() {
     domain: "",
     budget_limit: "5000.00",
     meeting_price: "1000.00",
-    linkedin_enabled: true,
+    linkedin_enabled: false,
     mcp_server_command: "",
     mcp_server_url: "",
   });
@@ -116,14 +116,6 @@ export default function OperationsOnboarding() {
               />
             </label>
           </div>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={form.linkedin_enabled}
-              onChange={update("linkedin_enabled", true)}
-            />
-            Enable LinkedIn workflow
-          </label>
           <label>
             MCP server command
             <input
@@ -182,10 +174,6 @@ export default function OperationsOnboarding() {
                 <div>
                   <dt>Meeting price</dt>
                   <dd>{money(variables.meeting_price)}</dd>
-                </div>
-                <div>
-                  <dt>LinkedIn</dt>
-                  <dd>{variables.linkedin_enabled ? "Enabled" : "Disabled"}</dd>
                 </div>
               </dl>
             </>

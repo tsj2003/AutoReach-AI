@@ -30,6 +30,7 @@ import hashlib
 import html as html_lib
 import json
 import logging
+import os
 import re
 import ssl
 import urllib.parse
@@ -600,11 +601,11 @@ def parse_linkedin_dork_snippet(
             job_title = m_role.group(1).strip()
             company = company or m_role.group(2).strip()
 
-    name_tokens = [t for t in re.split(r"\s+", full_name) if t]
+    name_tokens = _clean_person_name_tokens(full_name)
     if not name_tokens:
         return None
-    first_name = re.sub(r"[^A-Za-z\-']", "", name_tokens[0]).capitalize()
-    last_name = re.sub(r"[^A-Za-z\-']", "", name_tokens[-1]).capitalize() if len(name_tokens) > 1 else ""
+    first_name = name_tokens[0]
+    last_name = name_tokens[-1] if len(name_tokens) > 1 else ""
     if not first_name:
         return None
     if not last_name:
@@ -616,8 +617,8 @@ def parse_linkedin_dork_snippet(
     if not job_title:
         job_title = "VP of Growth" if invent_missing_title else ""
     company = company or fallback_company or ("Enterprise Technology" if invent_missing_title else "")
-    comp_slug = re.sub(r"[^a-z0-9]", "", company.lower().split()[0] if company.split() else "company")
-    company_domain = company.lower() if "." in company else f"{comp_slug}.com"
+    company = re.sub(r"\s*\.\.\..*$", "", company).strip(" .-|")
+    company_domain = _domain_from_company(company)
 
     location = fallback_location
     loc_m = re.search(
@@ -641,6 +642,158 @@ def parse_linkedin_dork_snippet(
         "location": location,
         "linkedin_url": linkedin_url,
     }
+
+
+_HONORIFICS = {"dr", "prof", "mr", "mrs", "ms", "miss"}
+_CREDENTIALS = {"phd", "md", "mba", "msc", "bsc", "cpa", "cfa", "jr", "sr", "ii", "iii"}
+
+
+def _domain_from_company(company: str) -> str:
+    """Use a real hostname when the company field is one. Otherwise slug only the first word."""
+    text = (company or "").strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if " " not in lowered and re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", lowered):
+        return lowered
+    slug = re.sub(r"[^a-z0-9]", "", lowered.split()[0])
+    return f"{slug}.com" if len(slug) >= 2 else ""
+
+
+def _clean_person_name_tokens(full_name: str) -> List[str]:
+    """Drop honorifics and trailing credentials so 'Dr. Ajay Singh, PhD' stays Ajay Singh."""
+    raw_tokens = [t for t in re.split(r"\s+", full_name or "") if t]
+    cleaned: List[str] = []
+    for token in raw_tokens:
+        bare = re.sub(r"[^A-Za-z\-']", "", token)
+        if not bare:
+            continue
+        key = bare.lower().rstrip(".")
+        if not cleaned and key in _HONORIFICS:
+            continue
+        if key in _CREDENTIALS:
+            continue
+        cleaned.append(bare[:1].upper() + bare[1:])
+    if len(cleaned) > 3:
+        cleaned = [cleaned[0], cleaned[-1]]
+    return cleaned
+
+
+def _ddg_result_page_is_blocked(html: str) -> bool:
+    if not html or not html.strip():
+        return True
+    low = html.lower()
+    if "result__a" in low:
+        return False
+    return True
+
+
+def _unwrap_ddg_href(href: str) -> str:
+    parsed_href = urllib.parse.urlparse(html_lib.unescape(href or ""))
+    qs = urllib.parse.parse_qs(parsed_href.query)
+    return urllib.parse.unquote(qs.get("uddg", [href])[0])
+
+
+def _fetch_ddg_via_reader(query: str, *, timeout: float = 12.0) -> str:
+    """Fetch the same DuckDuckGo results through a reader when the datacenter IP is blocked.
+
+    Direct html.duckduckgo.com answers bot traffic with an anomaly page and zero profiles.
+    r.jina.ai returns that same result page as text, which still contains the public LinkedIn hits.
+    """
+    target = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+    url = "https://r.jina.ai/" + target
+    return _default_http_fetch(
+        url,
+        timeout=timeout,
+        headers={"User-Agent": "AttainlyPeopleSearch/1.0", "Accept": "text/plain"},
+    )
+
+
+def _parse_ddg_reader_markdown(
+    markdown: str,
+    *,
+    fallback_company: str = "",
+    fallback_location: str = "",
+    max_results: int = 12,
+    invent_missing_title: bool = False,
+) -> List[Dict[str, Any]]:
+    """Parse reader markdown of a DuckDuckGo HTML results page into LinkedIn leads."""
+    if not markdown:
+        return []
+    results: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    chunks = re.split(r"(?=^## \[)", markdown, flags=re.MULTILINE)
+    for chunk in chunks:
+        heading = re.search(
+            r"^## \[(?P<title>[^\]]+)\]\((?P<href>https://duckduckgo\.com/l/\?[^)]+)\)",
+            chunk,
+            flags=re.IGNORECASE,
+        )
+        if not heading:
+            continue
+        target_url = _unwrap_ddg_href(heading.group("href"))
+        snippet_lines = []
+        for line in chunk.splitlines()[1:]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("## ") or stripped.startswith("[!"):
+                continue
+            if "duckduckgo.com/l/" in stripped and stripped.startswith("["):
+                continue
+            snippet_lines.append(re.sub(r"\*\*", "", stripped))
+            if len(snippet_lines) >= 2:
+                break
+        lead = parse_linkedin_dork_snippet(
+            heading.group("title"),
+            target_url,
+            " ".join(snippet_lines),
+            fallback_company=fallback_company,
+            fallback_location=fallback_location,
+            invent_missing_title=invent_missing_title,
+        )
+        if lead and lead["linkedin_url"] not in seen_urls:
+            seen_urls.add(lead["linkedin_url"])
+            lead["discovery_source"] = "duckduckgo_reader_linkedin"
+            results.append(lead)
+            if len(results) >= max_results:
+                break
+    return results
+
+
+def build_icp_dork_queries(
+    job_titles: Optional[List[str]] = None,
+    search_keywords: Optional[List[str]] = None,
+    industries: Optional[List[str]] = None,
+    locations: Optional[List[str]] = None,
+    *,
+    limit: int = 5,
+) -> List[str]:
+    """Title-first LinkedIn queries.
+
+    Stacking title + keyword + industry + location in one quoted query returns no hits.
+    A title on its own is what public search actually answers.
+    """
+    titles = [t.strip() for t in (job_titles or []) if str(t).strip()]
+    keywords = [k.strip() for k in (search_keywords or []) if str(k).strip()]
+    industries = [i.strip() for i in (industries or []) if str(i).strip()]
+    locations = [loc.strip() for loc in (locations or []) if str(loc).strip()]
+    loc = locations[0] if locations else ""
+
+    def _dork(*parts: str) -> str:
+        quoted = " ".join(f'"{p}"' for p in parts if p)
+        return f"site:linkedin.com/in/ {quoted}".strip()
+
+    queries: List[str] = []
+    for title in titles[:4]:
+        queries.append(_dork(title, loc))
+    if titles and keywords:
+        queries.append(_dork(titles[0], keywords[0], loc))
+    elif not titles and (keywords or industries):
+        queries.append(_dork((keywords or industries)[0], loc))
+    deduped: List[str] = []
+    for query in queries:
+        if query not in deduped:
+            deduped.append(query)
+    return deduped[:limit]
 
 
 def dork_duckduckgo_linkedin(
@@ -687,7 +840,20 @@ def dork_duckduckgo_linkedin(
             results.append(lead)
             if len(results) >= max_results:
                 break
-    return results
+    if results:
+        return results
+    # Datacenter IPs get a DuckDuckGo anomaly page. Read the same query through
+    # the reader only for the real fetcher, never during tests or injected doubles.
+    if http_fetcher is not _default_http_fetch or os.getenv("PYTEST_CURRENT_TEST"):
+        return results
+    markdown = _fetch_ddg_via_reader(query, timeout=max(timeout, 12.0))
+    return _parse_ddg_reader_markdown(
+        markdown,
+        fallback_company=fallback_company,
+        fallback_location=fallback_location,
+        max_results=max_results,
+        invent_missing_title=invent_missing_title,
+    )
 
 
 def dork_bing_rss_linkedin(
@@ -1185,24 +1351,13 @@ class ApolloSpiderEngine:
         keywords = [k.strip() for k in (search_keywords or []) if str(k).strip()]
         industries = [i.strip() for i in (industries or []) if str(i).strip()]
         locations = [loc.strip() for loc in (locations or []) if str(loc).strip()]
-        queries: List[str] = []
         loc = locations[0] if locations else ""
-        industry = industries[0] if industries else ""
-        keyword = keywords[0] if keywords else ""
-
-        def _dork(*parts: str) -> str:
-            quoted = " ".join(f'"{p}"' for p in parts if p)
-            return f"site:linkedin.com/in/ {quoted}".strip()
-
-        if titles:
-            for title in titles[:6]:
-                queries.append(_dork(title, keyword, industry, loc))
-                if keyword and keyword.lower() not in title.lower():
-                    queries.append(_dork(title, keyword, loc))
-                if industry and industry.lower() not in title.lower():
-                    queries.append(_dork(title, industry, loc))
-        elif keyword or industry:
-            queries.append(_dork(keyword, industry, loc))
+        queries = build_icp_dork_queries(
+            titles,
+            keywords,
+            industries,
+            locations,
+        )
 
         seen_urls: set[str] = set()
         people: List[Dict[str, Any]] = []
@@ -1214,7 +1369,7 @@ class ApolloSpiderEngine:
             hits = dork_duckduckgo_linkedin(
                 query,
                 fallback_company="",
-                fallback_location=loc or "United States",
+                fallback_location=loc,
                 max_results=min(per_query, remaining),
                 http_fetcher=self._http_fetcher,
                 invent_missing_title=invent_missing_title,
@@ -1223,7 +1378,7 @@ class ApolloSpiderEngine:
                 bing = dork_bing_rss_linkedin(
                     query,
                     fallback_company="",
-                    fallback_location=loc or "United States",
+                    fallback_location=loc,
                     max_results=min(per_query, remaining) - len(hits),
                     http_fetcher=self._http_fetcher,
                     invent_missing_title=invent_missing_title,

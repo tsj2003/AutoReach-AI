@@ -416,6 +416,22 @@ class EngineRuntime:
         return True
 
     def _execute_one(self, job: Job) -> None:
+        # Phase one does not invoke the LinkedIn adapter. Fail closed so a
+        # leftover linkedin.action job cannot be marked sent.
+        if job.kind == JobKind.LINKEDIN_ACTION and job.state in (
+            JobState.PENDING.value,
+            JobState.APPROVED.value,
+        ):
+            if job.state == JobState.APPROVED.value:
+                job.state = JobStateMachine.transition(job.state, JobState.RUNNING).value
+                job.attempt += 1
+            self._fail_job(
+                job,
+                error="LinkedIn outreach is paused for phase one. Add an email step. Nothing was sent.",
+                retryable=False,
+            )
+            return
+
         # 1. HITL gate — if the job needs approval and is still pending, park it.
         if job.requires_approval and job.state == JobState.PENDING.value:
             job.state = JobStateMachine.transition(

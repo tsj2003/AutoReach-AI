@@ -45,6 +45,17 @@ from engine.security.secrets import decrypt_text, encrypt_text
 
 logger = logging.getLogger(__name__)
 
+
+def _li_debug(hypothesis_id: str, location: str, message: str, data: dict) -> None:
+    # #region agent log
+    try:
+        import time as _time
+        with open("/Users/tarandeepsinghjuneja/AutoReach-AI/.cursor/debug-8a9760.log", "a", encoding="utf-8") as _df:
+            _df.write(json.dumps({"sessionId": "8a9760", "runId": "pre-fix", "hypothesisId": hypothesis_id, "location": location, "message": message, "data": data, "timestamp": int(_time.time() * 1000)}) + "\n")
+    except Exception:
+        pass
+    # #endregion
+
 VOYAGER_BASE_URL = "https://www.linkedin.com/voyager/api"
 FULL_PROFILE_DECORATION_ID = (
     "com.linkedin.voyager.dash.deco.identity.profile.FullProfileWithEntities-93"
@@ -372,7 +383,18 @@ class LinkedInProvider:
                         payload = {"data": payload}
                 except Exception:
                     payload = {"raw_text": response.text[:1000]}
-                return status, payload, ("live_voyager" if status < 400 else "live_voyager_fallback")
+                call_mode = "live_voyager" if status < 400 else "live_voyager_fallback"
+                # #region agent log
+                _raw = payload.get("raw_text") if isinstance(payload, dict) else ""
+                _head = (_raw if isinstance(_raw, str) else "")[:180].lower()
+                _li_debug("A", "linkedin_provider.py:_voyager_request", "voyager result", {"method": method.upper(), "path": url.split("?")[0].rsplit("/", 1)[-1], "status": status, "mode": call_mode, "content_type": str(response.headers.get("content-type") or "")[:60], "body_keys": sorted(payload.keys())[:8] if isinstance(payload, dict) else [], "text_len": len(_raw) if isinstance(_raw, str) else 0, "mentions_forbidden": "forbidden" in _head, "mentions_csrf": "csrf" in _head, "is_html": _head.lstrip().startswith("<"), "sent_content_type": "Content-Type" in headers, "has_decoration": bool((params or {}).get("decorationId"))})
+                _hist = []
+                for _hop in response.history[:4]:
+                    _loc = urllib.parse.urlparse(str(_hop.headers.get("location") or ""))
+                    _hist.append({"status": _hop.status_code, "path": _loc.path[-48:]})
+                _li_debug("F", "linkedin_provider.py:_voyager_request", "redirect chain", {"redirects": len(response.history), "history": _hist, "final_path": urllib.parse.urlparse(str(response.url)).path[-48:]})
+                # #endregion
+                return status, payload, call_mode
         except Exception as exc:
             logger.warning("Voyager HTTP call to %s encountered network exception: %s", url, exc)
             return 599, {"error": str(exc), "url": url}, "live_voyager_network_fallback"
@@ -455,6 +477,20 @@ class LinkedInProvider:
             "decorationId": FULL_PROFILE_DECORATION_ID,
         }
         status, data, call_mode = self._voyager_request("GET", endpoint, params=params)
+        # #region agent log
+        if status >= 400:
+            _me_status, _me_data, _me_mode = self._voyager_request("GET", f"{VOYAGER_BASE_URL}/me")
+            _view_status, _view_data, _view_mode = self._voyager_request("GET", f"{VOYAGER_BASE_URL}/identity/profiles/{public_id}/profileView")
+            _gq_status, _gq_data, _gq_mode = self._voyager_request(
+                "GET",
+                f"{VOYAGER_BASE_URL}/graphql",
+                params={"variables": f"(vanityName:{public_id})", "queryId": "voyagerIdentityDashProfiles.34ead06db82a2cc9a778fac97f69ad6a"},
+            )
+            def _real_urn(blob: Any) -> bool:
+                text = json.dumps(blob)[:6000] if isinstance(blob, (dict, list)) else ""
+                return "urn:li:fsd_profile:ACoAA" in text
+            _li_debug("A", "linkedin_provider.py:visit_profile_sync", "alternate profile endpoints", {"me_status": _me_status, "me_mode": _me_mode, "me_real_urn": _real_urn(_me_data), "view_status": _view_status, "view_mode": _view_mode, "view_real_urn": _real_urn(_view_data), "graphql_status": _gq_status, "graphql_mode": _gq_mode, "graphql_real_urn": _real_urn(_gq_data)})
+        # #endregion
 
         # Parse Voyager normalized JSON (`elements` or `included`)
         profile_obj: Dict[str, Any] = {}
@@ -476,6 +512,31 @@ class LinkedInProvider:
             or profile_obj.get("dashEntityUrn")
             or f"urn:li:fsd_profile:{extract_profile_id_from_urn(public_id)}"
         )
+        # #region agent log
+        _hashed = "ACoAA" + hashlib.sha1(public_id.encode("utf-8")).hexdigest()[:16]
+        _li_debug("E", "linkedin_provider.py:visit_profile_sync", "profile parse", {"http_status": status, "mode": call_mode, "element_count": len(elements) if isinstance(elements, list) else 0, "included_count": len(data.get("included") or []) if isinstance(data, dict) else 0, "got_entity_urn": bool(profile_obj.get("entityUrn") or profile_obj.get("dashEntityUrn")), "urn_is_hashed": extract_profile_id_from_urn(entity_urn) == _hashed})
+        # #endregion
+        real_urn = str(profile_obj.get("entityUrn") or profile_obj.get("dashEntityUrn") or "")
+        if call_mode != "dry_run_no_cookie" and (status >= 400 or not real_urn.startswith("urn:li:fsd_profile:")):
+            return {
+                "ok": False,
+                "action": "visitProfile",
+                "mode": call_mode,
+                "http_status": status,
+                "endpoint": endpoint,
+                "public_id": public_id,
+                "profile_url": f"https://www.linkedin.com/in/{public_id}",
+                "entity_urn": "",
+                "first_name": "",
+                "last_name": "",
+                "full_name": "",
+                "headline": "",
+                "title": "",
+                "company_name": "",
+                "company_domain": "",
+                "profile_view_fired": False,
+                "error": "LinkedIn did not return this member id, so nothing was sent.",
+            }
         if not entity_urn.startswith("urn:li:fsd_profile:"):
             entity_urn = f"urn:li:fsd_profile:{extract_profile_id_from_urn(entity_urn)}"
 
@@ -488,9 +549,10 @@ class LinkedInProvider:
             fallback_company=str(profile_obj.get("companyName") or ""),
         )
 
-        # Fire profile view event if cookie is present
+        # Fire profile view event if cookie is present and the member id came from LinkedIn.
         view_endpoint = f"{VOYAGER_BASE_URL}/identity/profiles/{public_id}/profileView"
-        if self.has_cookie:
+        hashed_id = "ACoAA" + hashlib.sha1(public_id.encode("utf-8")).hexdigest()[:16]
+        if self.has_cookie and extract_profile_id_from_urn(entity_urn) != hashed_id:
             self._voyager_request("POST", view_endpoint, json_body={"viewedProfileUrn": entity_urn})
 
         return {
@@ -549,7 +611,18 @@ class LinkedInProvider:
             profile_urn = str(profile_url_or_urn)
         else:
             prof = self.visit_profile_sync(profile_url_or_urn)
-            profile_urn = prof["entity_urn"]
+            profile_urn = str(prof.get("entity_urn") or "")
+            if not prof.get("ok") or not profile_urn:
+                return {
+                    "ok": False,
+                    "action": "likePosts",
+                    "mode": prof.get("mode") or "live_voyager_fallback",
+                    "http_status": int(prof.get("http_status") or 422),
+                    "profile_urn": "",
+                    "liked_count": 0,
+                    "liked_activity_urns": [],
+                    "response": {"code": "PROFILE_UNRESOLVED"},
+                }
 
         feed_endpoint = f"{VOYAGER_BASE_URL}/identity/profileUpdatesV2"
         feed_params = {
@@ -699,12 +772,23 @@ class LinkedInProvider:
         """Execute `POST /voyager/api/voyagerRelationshipsDashMemberRelationships?action=verifyQuotaAndCreateV2`
         with `inviteeProfileUrn: "urn:li:fsd_profile:{profile_id}"` and optional `customMessage`."""
         profile_id = extract_profile_id_from_urn(profile_url_or_urn)
+        endpoint = f"{VOYAGER_BASE_URL}/voyagerRelationshipsDashMemberRelationships"
         if not str(profile_url_or_urn).startswith("urn:li:fsd_profile:") and self.has_cookie:
             resolved = self.visit_profile_sync(profile_url_or_urn)
+            if not resolved.get("ok") or not resolved.get("entity_urn"):
+                return {
+                    "ok": False,
+                    "action": "invitationNote" if custom_message and str(custom_message).strip() else "invitation",
+                    "mode": resolved.get("mode") or "live_voyager_fallback",
+                    "http_status": int(resolved.get("http_status") or 422),
+                    "endpoint": f"{endpoint}?action=verifyQuotaAndCreateV2",
+                    "inviteeProfileUrn": "",
+                    "customMessage": None,
+                    "response": {"code": "PROFILE_UNRESOLVED"},
+                }
             profile_id = extract_profile_id_from_urn(resolved["entity_urn"])
 
         invitee_urn = f"urn:li:fsd_profile:{profile_id}"
-        endpoint = f"{VOYAGER_BASE_URL}/voyagerRelationshipsDashMemberRelationships"
         params = {"action": "verifyQuotaAndCreateV2"}
 
         capped_note: Optional[str] = None
@@ -712,25 +796,31 @@ class LinkedInProvider:
             limit = max(1, min(note_limit, 280))
             capped_note = custom_message.strip()[:limit]
 
-        body: Dict[str, Any] = {
-            "invitee": {
-                "inviteeUnion": {
-                    "memberProfile": invitee_urn,
-                }
-            },
-            "inviteeProfileUrn": invitee_urn,
-        }
-        if capped_note:
-            body["customMessage"] = capped_note
+        pub = extract_public_id(profile_url_or_urn)
+        hashed = "ACoAA" + hashlib.sha1(pub.encode("utf-8")).hexdigest()[:16]
+        if profile_id == hashed:
+            status, resp_data, call_mode = 422, {"code": "PROFILE_UNRESOLVED"}, "live_voyager"
+        else:
+            body: Dict[str, Any] = {
+                "invitee": {
+                    "inviteeUnion": {
+                        "memberProfile": invitee_urn,
+                    }
+                },
+                "inviteeProfileUrn": invitee_urn,
+            }
+            if capped_note:
+                body["customMessage"] = capped_note
 
-        status, resp_data, call_mode = self._voyager_request(
-            "POST",
-            endpoint,
-            params=params,
-            json_body=body,
-        )
+            status, resp_data, call_mode = self._voyager_request(
+                "POST",
+                endpoint,
+                params=params,
+                json_body=body,
+            )
+        ok = status < 400 and call_mode == "live_voyager"
         return {
-            "ok": status < 400 or call_mode != "live_voyager",
+            "ok": ok,
             "action": "invitationNote" if capped_note else "invitation",
             "mode": call_mode,
             "http_status": status,
@@ -844,7 +934,7 @@ class LinkedInProvider:
             )
 
         return {
-            "ok": last_status < 400 or call_mode != "live_voyager",
+            "ok": last_status < 400 and call_mode == "live_voyager",
             "action": "message",
             "mode": call_mode,
             "http_status": last_status,

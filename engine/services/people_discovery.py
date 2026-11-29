@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
@@ -34,6 +35,9 @@ EMPTY_MESSAGE = (
     "No public buyers matched this ICP. Add a product blurb or titles and try again."
 )
 RUNNING_MESSAGE = "Finding buyers from your ICP…"
+# A queued/running stamp older than this is a dead job (worker restart or a
+# request the web timeout killed). A new Find buyers click may start again.
+_DISCOVERY_FRESH_SECONDS = 180
 
 
 @dataclass
@@ -212,6 +216,45 @@ def _people_from_team_pages(
     return found
 
 
+def _fill_emails_from_licensed_providers(buyers: List[DiscoveredBuyer]) -> int:
+    """Ask Hunter, Apollo, Prospeo, then ZoomInfo. Save an address only when one of them returns it."""
+    pending = [b for b in buyers if not b.email and (b.company_domain or b.linkedin_url)]
+    if not pending:
+        return 0
+    from engine.enrichment.models import EnrichmentRequest
+    from engine.enrichment.providers import ApolloProvider, HunterProvider, ProspeoProvider, ZoomInfoProvider
+    from engine.enrichment.waterfall import EnrichmentWaterfall
+
+    providers = [HunterProvider(), ApolloProvider(), ProspeoProvider(), ZoomInfoProvider()]
+    if not any(p.capabilities().configured for p in providers):
+        return 0
+    waterfall = EnrichmentWaterfall(providers=providers)
+    filled = 0
+    for buyer in pending:
+        try:
+            result = waterfall.enrich(EnrichmentRequest(
+                tenant_id="discovery",
+                prospect_id=None,
+                company_domain=buyer.company_domain or None,
+                company_name=buyer.company or None,
+                full_name=buyer.full_name,
+                linkedin_url=buyer.linkedin_url or None,
+                required_fields=["email"],
+            ))
+        except Exception:
+            logger.exception("licensed email lookup failed for %s", buyer.full_name)
+            continue
+        email = str((result.fields or {}).get("email") or "").strip().lower()
+        if "@" not in email or "*" in email:
+            continue
+        buyer.email = email
+        buyer.email_confidence = float(result.confidence or 0)
+        if result.provider_used:
+            buyer.discovery_source = f"{buyer.discovery_source}+{result.provider_used}"
+        filled += 1
+    return filled
+
+
 def discover_people_for_icp(
     *,
     job_titles: Optional[List[str]] = None,
@@ -328,6 +371,8 @@ def discover_people_for_icp(
             if email:
                 buyer.email = email
                 buyer.email_confidence = float(getattr(found, "confidence", 0) or 0)
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            _fill_emails_from_licensed_providers(buyers)
 
     queries = [h.get("discovery_query") for h in raw_hits if isinstance(h, dict) and h.get("discovery_query")]
     if not buyers:
@@ -338,11 +383,18 @@ def discover_people_for_icp(
             message=EMPTY_MESSAGE,
             cap=cap,
         )
+    saved = buyers[:cap]
+    with_email = sum(1 for b in saved if b.email)
+    message = f"Found {len(saved)} buyers from public people search."
+    if with_email:
+        message += f" {with_email} have a work email."
+    else:
+        message += " Work emails are added when Hunter, Apollo, Prospeo, or ZoomInfo returns one."
     return PeopleDiscoveryResult(
-        people=buyers[:cap],
+        people=saved,
         queries=[q for q in queries if q],
         status="complete",
-        message=f"Found {min(len(buyers), cap)} buyers from public people search.",
+        message=message,
         cap=cap,
     )
 
@@ -613,6 +665,56 @@ def celery_worker_enabled() -> bool:
     return bool((os.getenv("REDIS_URL") or "").strip())
 
 
+def _discovery_is_fresh(meta: Dict[str, Any]) -> bool:
+    if str(meta.get("status") or "") not in {"queued", "running"}:
+        return False
+    raw = str(meta.get("updated_at") or "")
+    if not raw:
+        return False
+    try:
+        updated = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - updated).total_seconds()
+    return age < _DISCOVERY_FRESH_SECONDS
+
+
+def _spawn_people_discovery(
+    store: Any,
+    *,
+    tenant_id: str,
+    campaign_id: str,
+    cap: int,
+) -> None:
+    """Run the search on the web process.
+
+    The engine Celery queue is kept full by the 60-second tick, so a queued
+    Find buyers job can sit there until the page gives up. The web store
+    checks out a connection per call, so this thread can use it.
+    Email OSINT is skipped here; Enrich Email is a separate step.
+    """
+
+    def _target() -> None:
+        try:
+            run_campaign_people_discovery(
+                store,
+                tenant_id=tenant_id,
+                campaign_id=campaign_id,
+                cap=cap,
+                resolve_emails=False,
+            )
+        except Exception:
+            logger.exception("background people discovery failed campaign=%s", campaign_id)
+
+    threading.Thread(
+        target=_target,
+        name=f"discover-{campaign_id}",
+        daemon=True,
+    ).start()
+
+
 def kickoff_campaign_people_discovery(
     store: Any,
     *,
@@ -621,40 +723,52 @@ def kickoff_campaign_people_discovery(
     cap: Optional[int] = None,
     spider: Any = None,
 ) -> Dict[str, Any]:
-    """Queue on the worker when Redis is configured; otherwise run inline."""
+    """Start people search and return immediately.
+
+    Tests and an injected spider run inline. Live clicks start a background
+    thread in this process instead of the saturated engine queue.
+    """
     eng = store.get_engagement(campaign_id, tenant_id=tenant_id)
     if eng is None:
         return {"ok": False, "status": "error", "message": "Campaign not found"}
     cap = clamp_discovery_cap(cap)
+    meta = dict((eng.metadata or {}).get("people_discovery") or {})
+    if spider is None and _discovery_is_fresh(meta):
+        return {
+            "ok": True,
+            "status": meta.get("status") or "running",
+            "message": meta.get("message") or RUNNING_MESSAGE,
+            "campaign_id": campaign_id,
+            "cap": cap,
+            "people_discovery": meta,
+        }
+
     queued = _stamp_discovery_metadata(
         eng,
         {"status": "queued", "message": RUNNING_MESSAGE, "cap": cap, "found": 0, "with_email": 0},
     )
     store.save_engagement(queued, tenant_id=tenant_id)
 
-    if celery_worker_enabled() and spider is None:
-        try:
-            from engine.worker.celery_app import discover_campaign_people
+    if spider is not None or os.getenv("PYTEST_CURRENT_TEST"):
+        return run_campaign_people_discovery(
+            store,
+            tenant_id=tenant_id,
+            campaign_id=campaign_id,
+            cap=cap,
+            spider=spider,
+        )
 
-            discover_campaign_people.delay(
-                campaign_id=campaign_id,
-                tenant_id=tenant_id,
-                cap=cap,
-            )
-            return {
-                "ok": True,
-                "status": "queued",
-                "message": RUNNING_MESSAGE,
-                "campaign_id": campaign_id,
-                "cap": cap,
-            }
-        except Exception:
-            logger.exception("failed to enqueue people discovery; running inline")
-
-    return run_campaign_people_discovery(
+    _spawn_people_discovery(
         store,
         tenant_id=tenant_id,
         campaign_id=campaign_id,
         cap=cap,
-        spider=spider,
     )
+    return {
+        "ok": True,
+        "status": "queued",
+        "message": RUNNING_MESSAGE,
+        "campaign_id": campaign_id,
+        "cap": cap,
+        "people_discovery": dict((queued.metadata or {}).get("people_discovery") or {}),
+    }

@@ -166,22 +166,36 @@ def _job_action_dict(job, store) -> dict[str, Any]:
 
 
 def _channels_from_sequence(sequence: list | None) -> list[str]:
-    """Derive display channels from saved sequence steps (Email / LinkedIn)."""
-    from engine.agents.outbound_agent import step_is_linkedin
+    """Phase one displays Email only. LinkedIn steps are not a channel."""
+    from engine.agents.outbound_agent import step_is_linkedin, step_is_paused_hold
 
-    channels: list[str] = []
-    seen: set[str] = set()
     seq = sequence if isinstance(sequence, list) else []
     if not seq:
         return ["Email"]
     for step in seq:
         if not isinstance(step, dict):
             continue
-        label = "LinkedIn" if step_is_linkedin(step) else "Email"
-        if label not in seen:
-            seen.add(label)
-            channels.append(label)
-    return channels or ["Email"]
+        if step_is_linkedin(step) or step_is_paused_hold(step):
+            continue
+        return ["Email"]
+    return []
+
+
+def _linkedin_paused_sequence(sequence: list | None) -> bool:
+    """True when the saved sequence cannot send because it has no email step."""
+    from engine.agents.outbound_agent import step_is_linkedin, step_is_paused_hold
+
+    seq = [s for s in (sequence or []) if isinstance(s, dict)]
+    if not seq:
+        return False
+    saw_block = False
+    saw_email = False
+    for step in seq:
+        if step_is_linkedin(step) or step_is_paused_hold(step):
+            saw_block = True
+        else:
+            saw_email = True
+    return saw_block and not saw_email
 
 
 def _execution_mode_label(metadata: dict) -> str:
@@ -207,6 +221,7 @@ def _eng_to_dict(eng, report=None):
         "body_template": metadata.get("body_template"),
         "sequence": sequence,
         "channels": _channels_from_sequence(sequence),
+        "linkedin_paused": _linkedin_paused_sequence(sequence),
         "execution_mode": _execution_mode_label(metadata),
         "reply_mode": metadata.get("reply_mode", "hitl"),
         "message_mode": metadata.get("message_mode", "ai"),
@@ -716,7 +731,10 @@ def patch_campaign(
         ):
             val = getattr(body, field_name, None)
             if val is not None:
-                cfg[field_name] = val
+                if field_name == "sequence":
+                    cfg[field_name] = _normalize_sequence(val if isinstance(val, list) else [])
+                else:
+                    cfg[field_name] = val
         store.save_agent(replace(agent, config=cfg))
     return _eng_to_dict(updated)
 
@@ -829,7 +847,22 @@ def _normalize_sequence(values: list[dict[str, Any]] | None) -> list[dict[str, A
         if raw.get("body_template"):
             step["body_template"] = raw["body_template"]
         out.append(step)
-    return out
+    from engine.agents.outbound_agent import step_is_linkedin
+
+    kept = [step for step in out if not step_is_linkedin(step)]
+    if out and not kept:
+        return [{
+            "step": 1,
+            "type": "paused",
+            "kind": "paused",
+            "channel": "paused",
+            "wait_days": 0,
+            "delay_days": 0,
+            "label": "LinkedIn paused for phase one — add an email step",
+        }]
+    for index, step in enumerate(kept, start=1):
+        step["step"] = index
+    return kept
 
 
 def _normalize_signal_types(values: list[str] | None) -> list[str]:
@@ -953,7 +986,10 @@ def _patched_campaign_metadata(existing: Any, body: CampaignPatch) -> dict[str, 
     ):
         val = getattr(body, field_name, None)
         if val is not None:
-            metadata[field_name] = val
+            if field_name == "sequence":
+                metadata[field_name] = _normalize_sequence(val if isinstance(val, list) else [])
+            else:
+                metadata[field_name] = val
     return metadata
 
 

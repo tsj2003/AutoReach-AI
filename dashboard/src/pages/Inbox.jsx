@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client.js";
 import {
@@ -8,72 +8,43 @@ import {
   GradientPill,
 } from "../components/gojiberry/index.js";
 
-const SAMPLE_UNIBOX_THREADS = [
-  {
-    id: "thread_li_1",
-    channel: "LinkedIn",
-    classification: "interested",
-    interested: true,
-    interested_reasoning:
-      "Prospect explicitly asked for pricing tiers and availability for a 15-minute walkthrough this Thursday.",
-    status: "pending",
-    prospect_name: "Liam Chen",
-    prospect_email: "liam.chen@vantascale.ai",
-    prospect_company: "VantaScale AI",
-    snippet: "Hey! Saw your note after commenting on the outbound post. Do you integrate with HubSpot? Free Thursday afternoon.",
-    bubbles: [
-      { sender: "agent", text: "Hi Liam — noticed your comment on the outbound benchmark thread.", time: "10:12 AM" },
-      { sender: "agent", text: "Quick question: how is VantaScale prioritizing high-intent accounts right now?", time: "10:12 AM" },
-      { sender: "prospect", text: "Hey! Saw your note after commenting on the outbound post.", time: "11:04 AM" },
-      { sender: "prospect", text: "Do you integrate with HubSpot? Free Thursday afternoon.", time: "11:05 AM" },
-    ],
-    ai_generated_reply:
-      "Yes — we have native bi-directional HubSpot sync plus 21 buying signals! Thursday at 2:00 PM ET works great. Here's my calendar link to lock it in: I'll send a Google Calendar invite from Attainly",
-    suggested_reply:
-      "Yes — we have native bi-directional HubSpot sync plus 21 buying signals! Thursday at 2:00 PM ET works great. Here's my calendar link to lock it in: I'll send a Google Calendar invite from Attainly",
-  },
-  {
-    id: "thread_em_2",
-    channel: "Email",
-    classification: "interested",
-    interested: true,
-    interested_reasoning:
-      "Positive buying intent detected: VP of Revenue Operations requested a demo link and cc'd Head of Sales.",
-    status: "pending",
-    prospect_name: "Emma Thompson",
-    prospect_email: "emma@pulsestack.io",
-    prospect_company: "PulseStack",
-    snippet: "Timing is actually spot on — we just raised our Series A and are hiring 4 SDRs. Can we do a quick walkthrough next Tuesday?",
-    bubbles: [
-      { sender: "agent", text: "Congrats on the Series A, Emma! Thought our autonomous signal agent might help your new SDR pod ramp 3x faster.", time: "Yesterday" },
-      { sender: "prospect", text: "Timing is actually spot on — we just raised our Series A and are hiring 4 SDRs. Can we do a quick walkthrough next Tuesday?", time: "9:40 AM" },
-    ],
-    ai_generated_reply:
-      "Thanks Emma — congrats again on the Series A! Tuesday at 11:00 AM ET or 2:30 PM ET works well on my end. Feel free to grab whichever slot is easiest here: I'll send a Google Calendar invite from Attainly",
-    suggested_reply:
-      "Thanks Emma — congrats again on the Series A! Tuesday at 11:00 AM ET or 2:30 PM ET works well on my end. Feel free to grab whichever slot is easiest here: I'll send a Google Calendar invite from Attainly",
-  },
-];
-
 export default function Inbox() {
   const { id } = useParams();
   const [folder, setFolder] = useState("primary");
-  const [channelFilter, setChannelFilter] = useState("all"); // "all" | "Email" | "LinkedIn"
   const [replies, setReplies] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [others, setOthers] = useState([]);
   const [err, setErr] = useState("");
   const [sentBanner, setSentBanner] = useState("");
   const [calendarStatus, setCalendarStatus] = useState(null);
   const [bookingBusyId, setBookingBusyId] = useState("");
+  const loadSeq = useRef(0);
 
-  function loadPrimary() {
+  function loadPrimary(reset) {
+    const seq = ++loadSeq.current;
+    if (reset) {
+      setLoading(true);
+      setLoadError("");
+      setReplies([]);
+    }
     api
       .get(`/api/inbox?campaign_id=${id}`)
       .then((res) => {
+        if (seq !== loadSeq.current) return;
         const list = Array.isArray(res) ? res : res?.items || [];
-        setReplies(list.length > 0 ? list : SAMPLE_UNIBOX_THREADS);
+        setReplies(list);
+        setLoadError("");
       })
-      .catch(() => setReplies(SAMPLE_UNIBOX_THREADS));
+      .catch(() => {
+        if (seq !== loadSeq.current) return;
+        if (reset) setReplies([]);
+        setLoadError("Could not load replies. Refresh the page and try again.");
+      })
+      .finally(() => {
+        if (seq !== loadSeq.current) return;
+        setLoading(false);
+      });
   }
 
   function loadOthers() {
@@ -84,7 +55,7 @@ export default function Inbox() {
   }
 
   function loadAll() {
-    loadPrimary();
+    loadPrimary(true);
     loadOthers();
     api
       .get("/api/calendar/status")
@@ -148,11 +119,7 @@ export default function Inbox() {
     }
   }
 
-  const visibleReplies = replies.filter((r) => {
-    const ch = r.channel || (r.id?.includes("li") ? "LinkedIn" : "Email");
-    if (channelFilter === "all") return true;
-    return ch.toLowerCase() === channelFilter.toLowerCase();
-  });
+  const visibleReplies = replies;
 
   return (
     <div>
@@ -160,14 +127,15 @@ export default function Inbox() {
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <PulseDot size={10} color="#D86B23" />
-            <HeaderTag variant={3} text="UNIBOX 2.0 · LINKEDIN + EMAIL" />
+            <HeaderTag variant={3} text="INBOX · EMAIL" />
           </div>
-          <h1 style={{ marginTop: 6 }}>Unified Multichannel Inbox</h1>
+          <h1 style={{ marginTop: 6 }}>Email inbox</h1>
         </div>
         <Link className="btn" to={`/campaigns/${id}`}>
           ← Campaign
         </Link>
       </div>
+      {loadError && replies.length > 0 && <div className="error">{loadError}</div>}
       {err && <div className="error">{err}</div>}
       {sentBanner && <div className="notice" style={{ marginBottom: 14 }}>{sentBanner}</div>}
 
@@ -178,7 +146,7 @@ export default function Inbox() {
             className={`gb-tab ${folder === "primary" ? "active" : ""}`}
             onClick={() => setFolder("primary")}
           >
-            Primary Threads ({replies.length})
+            Primary Threads ({loading ? "…" : replies.length})
           </button>
           <button
             type="button"
@@ -189,22 +157,13 @@ export default function Inbox() {
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6 }}>
-          {["all", "LinkedIn", "Email"].map((ch) => (
-            <button
-              key={ch}
-              type="button"
-              className={`btn small ${channelFilter === ch ? "primary" : ""}`}
-              onClick={() => setChannelFilter(ch)}
-            >
-              {ch === "all" ? "All Channels" : ch === "LinkedIn" ? "in LinkedIn DMs" : "📧 Cold Email"}
-            </button>
-          ))}
-        </div>
       </div>
 
       {folder === "primary" && (
         <PrimaryFolder
+          campaignId={id}
+          loading={loading}
+          loadError={loadError}
           replies={visibleReplies}
           act={act}
           calendarStatus={calendarStatus}
@@ -220,14 +179,26 @@ export default function Inbox() {
   );
 }
 
-function PrimaryFolder({ replies, act, calendarStatus, onConnectCalendar, onBookMeeting, bookingBusyId }) {
+function PrimaryFolder({ campaignId, loading, loadError, replies, act, calendarStatus, onConnectCalendar, onBookMeeting, bookingBusyId }) {
+  if (loading) {
+    return <p className="muted">Loading replies…</p>;
+  }
+  if (loadError && replies.length === 0) {
+    return <div className="error">Could not load replies. Refresh the page and try again.</div>;
+  }
   if (replies.length === 0) {
-    return <p className="muted">No tracked replies in this channel filter.</p>;
+    return (
+      <p className="muted">
+        No replies yet. <Link to="/operations/mailboxes">Connect a mailbox</Link>,{" "}
+        <Link to={`/campaigns/${campaignId}`}>approve a send</Link>, then wait for a real reply.
+        This inbox stays empty until someone actually writes back.
+      </p>
+    );
   }
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {replies.map((r, idx) => {
-        const channel = r.channel || (idx % 2 === 0 ? "LinkedIn" : "Email");
+      {replies.map((r) => {
+        const channel = r.channel && r.channel !== "LinkedIn" ? r.channel : "Email";
         const isInterested =
           r.interested !== undefined
             ? r.interested

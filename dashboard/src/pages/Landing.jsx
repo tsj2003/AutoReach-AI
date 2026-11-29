@@ -98,7 +98,7 @@ const SIGNAL_PLAYBOOKS = [
     title: "Competitor Post Engagers",
     badge: "Social Intent",
     color: "#D86B23",
-    desc: "Extracts prospects liking or commenting on competitor LinkedIn posts and launches a 7-step LinkedIn + Email sequence.",
+    desc: "Uses competitor-engagement signals to draft an email. Phase one sends email only.",
   },
   {
     tag: "[ SIGNAL PLAYBOOK 04 ]",
@@ -479,7 +479,7 @@ export default function Landing() {
                   {[
                     { who: "Liam Chen · Head of Sales @ Veloce", sig: "Liked competitor post (Clay)", score: "92%" },
                     { who: "Emma Thompson · VP GTM @ Arcline", sig: "Visited /pricing page twice", score: "89%" },
-                    { who: "Noah Patel · CRO @ LatticeFlow", sig: "Hiring 4 SDRs + Raised Series A", score: "95%" },
+                    { who: "Noah Patel · CRO @ LatticeFlow", sig: "Hiring 4 SDRs", score: "95%" },
                   ].map((item) => (
                     <div
                       key={item.who}
@@ -508,7 +508,7 @@ export default function Landing() {
               {browserTab === "copilot" && (
                 <div style={{ zIndex: 2, width: "86%", background: "#fff", border: "var(--gb-hairline)", padding: 18, textAlign: "left" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-                    <strong style={{ fontSize: 13 }}>Claude 4.5 Multichannel Draft · LinkedIn + Email</strong>
+                    <strong style={{ fontSize: 13 }}>Email draft · approve before send</strong>
                     <GradientPill variant="yellow">AI Copilot Ready</GradientPill>
                   </div>
                   <p style={{ fontSize: 12.5, color: "#333", background: "#F5F4F3", padding: 12, margin: "8px 0" }}>
@@ -743,7 +743,7 @@ export default function Landing() {
                 <h3>Your agent finds your buyers</h3>
                 <p>
                   It detects buying signals, scores your best prospects, and
-                  starts contacting them across email and socials, automatically.
+                  starts contacting them by email, after you approve the draft.
                 </p>
                 <div className="gb-step-foot">
                   Outbound that used to require a full team now runs with AI.
@@ -1548,7 +1548,7 @@ function GlassMailLinkedInVisual() {
           <rect x="4" y="4" width="76" height="72" rx="14" fill="#0F172A" stroke="#CBD5E1" strokeWidth="1.5" />
           <circle cx="42" cy="40" r="20" stroke="#E2E8F0" strokeWidth="2.5" />
           <text x="42" y="46" textAnchor="middle" fill="#FFFFFF" fontSize="18" fontWeight="800" fontFamily="Inter">
-            in
+            ✉
           </text>
         </g>
       </svg>

@@ -28,15 +28,33 @@ function isRevenueCategory(category) {
   return category === "meeting_booked" || category === "meeting_qualified" || category.startsWith("revenue");
 }
 
-const GOJIBERRY_STEP_TYPES = [
-  { kind: "VISIT_PROFILE", label: "Visit LinkedIn Profile", channel: "linkedin", icon: "👁️" },
-  { kind: "LIKE_POSTS", label: "Like Recent Posts", channel: "linkedin", icon: "👍" },
-  { kind: "COMMENT_ON_POST", label: "Comment on Post", channel: "linkedin", icon: "💬" },
-  { kind: "LINKEDIN_CONNECT", label: "Connection Request", channel: "linkedin", icon: "🤝" },
-  { kind: "CONNECTION_NOTE", label: "Connection Request + Note", channel: "linkedin", icon: "📝" },
-  { kind: "LINKEDIN_MESSAGE", label: "LinkedIn Message", channel: "linkedin", icon: "✉️" },
-  { kind: "EMAIL", label: "Email", channel: "email", icon: "📧" },
-];
+const EMAIL_STEP = { kind: "EMAIL", label: "Email", channel: "email", icon: "📧" };
+const GOJIBERRY_STEP_TYPES = [EMAIL_STEP];
+
+function stepKind(step) {
+  return String(step?.kind || step?.type || step?.channel || "").toLowerCase().replace(/[-_\s]/g, "");
+}
+
+function isPausedHold(step) {
+  const kind = stepKind(step);
+  const channel = String(step?.channel || "").toLowerCase();
+  return channel === "paused" || kind === "paused";
+}
+
+function isLinkedInStep(step) {
+  const kind = stepKind(step);
+  const channel = String(step?.channel || "").toLowerCase();
+  if (channel === "email" || kind === "email") return false;
+  if (isPausedHold(step)) return false;
+  const linkedinKinds = new Set([
+    "visitprofile", "likeposts", "comment", "commentonpost", "linkedincomment",
+    "invitation", "invitationnote", "connectionnote", "connectionrequest",
+    "message", "voicemessage", "voicenote", "linkedin", "linkedinvisit",
+    "linkedinlike", "linkedinconnect", "linkedindm", "linkedinmessage",
+    "linkedinvoicenote",
+  ]);
+  return channel === "linkedin" || linkedinKinds.has(kind) || kind.startsWith("linkedin");
+}
 
 // Empty until campaign loads a saved sequence — no fake LinkedIn theater by default.
 const INITIAL_SEQUENCE = [];
@@ -108,11 +126,10 @@ export default function CampaignDetail() {
   const [messageMode, setMessageMode] = useState("ai"); // "ai" | "template"
   const [tone, setTone] = useState("Conversational & Peer-to-Peer");
   const [goal, setGoal] = useState("Book 15-min Discovery Demo");
-  const [skipInvitationAfterDays, setSkipInvitationAfterDays] = useState(3);
   const [sequenceSteps, setSequenceSteps] = useState(INITIAL_SEQUENCE);
   const [newStepKind, setNewStepKind] = useState("EMAIL");
   const [savedNotice, setSavedNotice] = useState("");
-  const [linkedinSeatCount, setLinkedinSeatCount] = useState(null);
+  const [linkedinPaused, setLinkedinPaused] = useState(false);
 
   function load() {
     setErr("");
@@ -126,25 +143,26 @@ export default function CampaignDetail() {
         if (data.tone) setTone(data.tone);
         if (data.goal) setGoal(data.goal);
         if (Array.isArray(data.sequence) && data.sequence.length) {
+          const emailSteps = data.sequence.filter((s) => !isLinkedInStep(s) && !isPausedHold(s));
+          const blocked = data.sequence.some((s) => isLinkedInStep(s) || isPausedHold(s));
+          setLinkedinPaused(blocked && emailSteps.length === 0);
           setSequenceSteps(
-            data.sequence.map((s, i) => ({
+            emailSteps.map((s, i) => ({
               id: s.id || `s${i + 1}`,
-              kind: s.kind || s.type || "EMAIL",
-              label: s.label || s.kind || s.type || `Step ${i + 1}`,
+              kind: "EMAIL",
+              label: s.label && !isLinkedInStep(s) ? s.label : "Email",
               waitDays: s.wait_days ?? s.delay_days ?? 0,
               note: s.note || "",
             }))
           );
+        } else {
+          setLinkedinPaused(false);
         }
         const reply = String(data.reply_mode || "").toLowerCase();
         if (reply === "auto" || reply === "full_auto") setAutonomyMode("full_auto");
         else setAutonomyMode("copilot");
       })
       .catch((e) => setErr(e.message));
-    api
-      .get("/api/linkedin/seats")
-      .then((res) => setLinkedinSeatCount(Array.isArray(res?.seats) ? res.seats.length : 0))
-      .catch(() => setLinkedinSeatCount(0));
     loadRoi();
     loadLaunchChecklist();
   }
@@ -273,19 +291,58 @@ export default function CampaignDetail() {
     setSequenceSteps((prev) => prev.filter((s) => s.id !== stepId));
   }
 
+  function moveSequenceStep(index, direction) {
+    setSequenceSteps((prev) => {
+      const next = index + direction;
+      if (next < 0 || next >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(next, 0, item);
+      return copy;
+    });
+  }
+
   async function saveModeAndSequence() {
     setSavedNotice("");
+    setErr("");
     try {
+      const emailSteps = sequenceSteps.filter((s) => !isLinkedInStep(s) && !isPausedHold(s));
+      const sequence = emailSteps.length
+        ? emailSteps.map((s) => ({
+            kind: "EMAIL",
+            type: "EMAIL",
+            channel: "email",
+            label: s.label || "Email",
+            wait_days: Number(s.waitDays) || 0,
+            delay_days: Number(s.waitDays) || 0,
+            note: s.note || "",
+          }))
+        : linkedinPaused
+          ? [{
+              kind: "paused",
+              type: "paused",
+              channel: "paused",
+              label: "LinkedIn paused for phase one — add an email step",
+              wait_days: 0,
+              delay_days: 0,
+            }]
+          : [];
       await api.patch(`/api/campaigns/${id}`, {
-        client_cure: c.client_cure || `${tone} · ${goal} · mode=${autonomyMode}`,
         message_mode: messageMode,
         tone,
         goal,
+        reply_mode: autonomyMode === "full_auto" ? "auto" : "hitl",
+        sequence,
       });
-    } catch (_) {}
-    setSavedNotice(
-      `Saved ${autonomyMode === "copilot" ? "AI Copilot" : "Full Auto 24/7"} mode, ${messageMode === "template" ? "Template" : "AI Personalized"} copywriting, and ${sequenceSteps.length}-step multichannel sequence.`
-    );
+      setLinkedinPaused(emailSteps.length === 0 && linkedinPaused);
+      setSavedNotice(
+        emailSteps.length === 0 && linkedinPaused
+          ? "Saved. LinkedIn is paused for phase one — add an email step before anything can send."
+          : `Saved ${autonomyMode === "copilot" ? "AI Copilot" : "Full Auto 24/7"} mode and ${emailSteps.length}-step email sequence.`
+      );
+    } catch (e) {
+      setErr(e.message || "Could not save the sequence");
+    }
   }
 
   if (err) return <div className="error">{err}</div>;
@@ -299,7 +356,7 @@ export default function CampaignDetail() {
     <div>
       <div className="page-head">
         <div>
-          <HeaderTag variant={3} text="MULTICHANNEL AI AGENT" />
+          <HeaderTag variant={3} text="EMAIL CAMPAIGN" />
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 6 }}>
             <h1>{c.customer_name}</h1>
             <span className={`pill pill-${c.status}`}>{c.status}</span>
@@ -351,11 +408,10 @@ export default function CampaignDetail() {
         </div>
       </div>
 
-      {linkedinSeatCount === 0 && (
+      {linkedinPaused && (
         <div className="notice" style={{ marginBottom: 14 }}>
-          No LinkedIn seat connected — LinkedIn steps (visit / like / comment / invite / DM) will
-          fall back to email.{" "}
-          <Link to="/operations/linkedin">Connect LinkedIn seat →</Link>
+          LinkedIn is paused for phase one. This sequence has no email step, so nothing
+          will send. Add an email step. Nothing was sent on LinkedIn.
         </div>
       )}
 
@@ -367,8 +423,7 @@ export default function CampaignDetail() {
             <HeaderTag variant={1} text="CONTROL & AUTONOMY" />
             <h3 style={{ marginTop: 6 }}>Mode &amp; Sequence Control Bar</h3>
             <p className="muted small">
-              Switch between AI Copilot (Approve before send) and Full Auto (24/7 Autonomous), choose AI Personalized or Template copy, and orchestrate Email + LinkedIn step types.
-              LinkedIn actions need a connected seat under Operations → LinkedIn.
+              Switch between AI Copilot (Approve before send) and Full Auto (24/7 Autonomous), and choose AI Personalized or Template copy. Phase one sends email only.
             </p>
           </div>
           <button className="gb-dark-btn" type="button" onClick={saveModeAndSequence}>
@@ -469,23 +524,8 @@ export default function CampaignDetail() {
         <div style={{ border: "var(--gb-hairline)", padding: 16, background: "#FAFAFA" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <strong style={{ fontSize: 13.5 }}>Multichannel Sequence Builder (7 Attainly Step Types)</strong>
+              <strong style={{ fontSize: 13.5 }}>Email sequence</strong>
               <GradientPill variant="mint">Email</GradientPill>
-              <GradientPill variant="yellow">LinkedIn Socials</GradientPill>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-              <span style={{ fontFamily: "var(--gb-font-mono)", fontSize: 11 }}>
-                skipInvitationAfterDays fallback:
-              </span>
-              <input
-                type="number"
-                min={1}
-                max={14}
-                value={skipInvitationAfterDays}
-                onChange={(e) => setSkipInvitationAfterDays(Number(e.target.value))}
-                style={{ width: 56, padding: "4px 6px", border: "var(--gb-hairline)", background: "#FFF" }}
-              />
-              <span className="muted small">days → pivot to Verified Email</span>
             </div>
           </div>
 
@@ -507,14 +547,25 @@ export default function CampaignDetail() {
                     <span style={{ fontFamily: "var(--gb-font-mono)", fontSize: 10.5, color: "#FA651E", fontWeight: 600 }}>
                       STEP 0{idx + 1} · DAY {s.waitDays}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => removeSequenceStep(s.id)}
-                      style={{ border: "none", background: "none", color: "#999", cursor: "pointer", fontSize: 11 }}
-                      title="Remove step"
-                    >
-                      ✕
-                    </button>
+                    <span style={{ display: "flex", gap: 4 }}>
+                      <button
+                        type="button"
+                        onClick={() => moveSequenceStep(idx, -1)}
+                        disabled={idx === 0}
+                        style={{ border: "none", background: "none", color: "#999", cursor: "pointer", fontSize: 11 }}
+                        title="Move earlier"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeSequenceStep(s.id)}
+                        style={{ border: "none", background: "none", color: "#999", cursor: "pointer", fontSize: 11 }}
+                        title="Remove step"
+                      >
+                        ✕
+                      </button>
+                    </span>
                   </div>
                   <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 4 }}>
                     {meta.icon} {s.label}
@@ -922,6 +973,9 @@ export default function CampaignDetail() {
             <li key={i}>
               <code>{e.kind}</code>
               <span className="muted small">{new Date(e.occurred_at).toLocaleString()}</span>
+              {(e.payload?.error || e.payload?.final_error) && (
+                <span className="muted small">{e.payload.error || e.payload.final_error}</span>
+              )}
             </li>
           ))}
           {c.events.length === 0 && <li className="muted">No events yet.</li>}

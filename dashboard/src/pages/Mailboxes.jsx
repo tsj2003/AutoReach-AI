@@ -88,6 +88,21 @@ export default function Mailboxes() {
     }
   }
 
+  async function removeMailbox(m) {
+    const label = m.email_address || "this mailbox";
+    if (!window.confirm(`Remove ${label}? It will stop sending and free the mailbox slot.`)) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await api.del(`/api/mailboxes/${m.id}`);
+      load();
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function pauseOrResume(id, action) {
     setBusy(true);
     try {
@@ -159,6 +174,16 @@ export default function Mailboxes() {
                   {m.status === "active" && (
                     <button className="btn small" disabled={busy} onClick={() => pauseOrResume(m.id, "pause")}>Pause</button>
                   )}
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={busy}
+                    onClick={() => removeMailbox(m)}
+                    title="Remove this Gmail mailbox"
+                    style={{ marginLeft: 8, color: "#B42318", borderColor: "#F0C6C0" }}
+                  >
+                    Delete
+                  </button>
                 </td>
               </tr>
             ))}

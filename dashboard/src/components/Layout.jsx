@@ -6,13 +6,13 @@ export default function Layout() {
   const { user, logout } = useAuth();
   const loc = useLocation();
   // Customer-core nav only — Integrations/MCP/Playbooks/Signals live on backup/full-product-surface.
+  // Phase one: email outreach. LinkedIn seat page is not linked.
   const nav = [
     { to: "/", label: "Dashboard", num: "01" },
     { to: "/campaigns", label: "Campaigns", num: "02" },
     { to: "/operations/mailboxes", label: "Mailboxes", num: "03" },
-    { to: "/operations/linkedin", label: "LinkedIn", num: "04" },
-    { to: "/operations", label: "Operations", num: "05" },
-    { to: "/billing", label: "Billing", num: "06" },
+    { to: "/operations", label: "Operations", num: "04" },
+    { to: "/billing", label: "Billing", num: "05" },
   ];
   return (
     <div className="shell">

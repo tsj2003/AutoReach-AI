@@ -171,7 +171,9 @@ def test_gojiberry_full_api_flow(gb_client: TestClient):
     assert "pain_points" in wb_data
     assert "target_job_titles" in wb_data
     assert "recommended_signals" in wb_data
-    assert len(wb_data["multichannel_sequence"]) >= 5
+    assert wb_data["multichannel_sequence"]
+    assert wb_data["multichannel_sequence"][0]["type"] == "email"
+    assert all(step.get("channel") != "linkedin" for step in wb_data["multichannel_sequence"])
 
     r_camp = gb_client.post(
         "/api/campaigns",
@@ -202,6 +204,8 @@ def test_gojiberry_full_api_flow(gb_client: TestClient):
     assert camp["split_linkedin_messages"] is True
     assert camp["subject_template"] == "Quick thought for {first_name}"
     assert len(camp["sequence"]) == 1
+    assert camp["sequence"][0]["channel"] != "linkedin"
+    assert camp["linkedin_paused"] is True
 
     r_patch_settings = gb_client.patch(
         f"/api/campaigns/{campaign_id}/settings",
@@ -268,10 +272,10 @@ def test_gojiberry_full_api_flow(gb_client: TestClient):
     assert r_rej.json()["fit"] == "bad_fit"
     assert r_rej.json()["reject_reason"] == "company_competitor"
 
-    # 5. 15-provider Waterfall Enrichment + Phone + Batch
+    # 5. Waterfall catalog includes optional ZoomInfo (unconfigured without credentials).
     r_prov = gb_client.get("/api/enrichment/providers", headers=headers)
     assert r_prov.status_code == 200
-    assert r_prov.json()["total_registered"] == 15
+    assert r_prov.json()["total_registered"] == 16
 
     r_enr = gb_client.post(
         f"/api/enrichment/prospect/{pid}",

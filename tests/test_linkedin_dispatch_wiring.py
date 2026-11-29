@@ -63,7 +63,46 @@ def test_linkedin_adapter_runs_invitation(monkeypatch):
     assert ctx.emit.call_args.args[0].kind == EventKind.LINKEDIN_SENT
 
 
-def test_outbound_plans_linkedin_job_when_seat_and_url(monkeypatch):
+def test_linkedin_adapter_does_not_mark_refused_invite_sent(monkeypatch):
+    store = MagicMock()
+    store.get_engagement_tenant_id.return_value = "t1"
+    adapter = LinkedInVoyagerAdapter(store=store)
+    fake_provider = MagicMock()
+    fake_provider.has_cookie = True
+    fake_provider.mode = "live_voyager"
+    fake_provider.send_invitation_sync.return_value = {
+        "ok": True,
+        "mode": "live_voyager_fallback",
+        "http_status": 400,
+        "inviteeProfileUrn": "urn:li:fsd_profile:ABC",
+        "response": {"code": "CANT_RESEND_YET"},
+    }
+    monkeypatch.setattr(
+        "engine.dispatch.linkedin_adapter.get_active_linkedin_provider",
+        lambda *a, **k: fake_provider,
+    )
+    job = SimpleNamespace(
+        id="job_li_refused",
+        engagement_id="eng1",
+        agent_id="ag1",
+        prospect_id="p1",
+        kind=JobKind.LINKEDIN_ACTION,
+        payload={
+            "channel": "linkedin",
+            "step_type": "invitationNote",
+            "linkedin_url": "https://www.linkedin.com/in/ada",
+            "body_text": "Hi",
+            "tenant_id": "t1",
+        },
+    )
+    ctx = MagicMock()
+    result = adapter.execute(job, context=ctx)
+    assert result.succeeded is False
+    assert "Nothing was sent" in (result.error or "")
+    ctx.emit.assert_not_called()
+
+
+def test_outbound_plans_email_not_linkedin_even_with_seat(monkeypatch):
     monkeypatch.setattr(
         "engine.dispatch.linkedin.tenant_has_linkedin_seat",
         lambda store, tid: True,
@@ -79,7 +118,7 @@ def test_outbound_plans_linkedin_job_when_seat_and_url(monkeypatch):
     )
     prospect = SimpleNamespace(
         id="p-1",
-        email="",
+        email="ada@analytical.example",
         full_name="Ada Lovelace",
         company="Analytical Engines",
         title="Founder",
@@ -94,7 +133,13 @@ def test_outbound_plans_linkedin_job_when_seat_and_url(monkeypatch):
         config={
             "sequence": [
                 {"kind": "VISIT_PROFILE", "channel": "linkedin", "wait_days": 0},
-                {"kind": "EMAIL", "channel": "email", "wait_days": 2, "subject_template": "Hi {first_name}"},
+                {
+                    "kind": "EMAIL",
+                    "channel": "email",
+                    "wait_days": 2,
+                    "subject_template": "Hi {first_name}",
+                    "body_template": "Hi {first_name}, {offer}",
+                },
             ],
             "hitl_threshold": 50,
             "plan_batch_size": 5,
@@ -111,7 +156,6 @@ def test_outbound_plans_linkedin_job_when_seat_and_url(monkeypatch):
 
     jobs = list(OutboundAgentV1().plan(agent, context=ctx))
     assert len(jobs) == 1
-    assert jobs[0].kind == JobKind.LINKEDIN_ACTION
-    assert jobs[0].payload["channel"] == "linkedin"
-    assert jobs[0].payload["step_type"] == "visitProfile"
-    assert jobs[0].payload["linkedin_url"].endswith("/ada")
+    assert jobs[0].kind == JobKind.EMAIL_SEND
+    assert jobs[0].payload["channel"] == "email"
+    assert jobs[0].kind != JobKind.LINKEDIN_ACTION

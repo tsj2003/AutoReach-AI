@@ -278,7 +278,11 @@ def list_mailboxes(
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
 ):
-    rows = [_mailbox_to_dict(m) for m in store.list_mailboxes(current_user.tenant_id)]
+    rows = [
+        _mailbox_to_dict(m)
+        for m in store.list_mailboxes(current_user.tenant_id)
+        if m.status != "revoked"
+    ]
     agent_debug(
         "A",
         "mailboxes.py:list_mailboxes",
@@ -497,6 +501,7 @@ def disconnect_mailbox(
     m = store.get_mailbox(mailbox_id)
     if not m or m.tenant_id != current_user.tenant_id:
         raise HTTPException(404, "Mailbox not found")
+    store.update_mailbox_credentials(mailbox_id, credentials_json={})
     store.update_mailbox_status(mailbox_id, status="revoked", last_error="disconnected by user")
 
 

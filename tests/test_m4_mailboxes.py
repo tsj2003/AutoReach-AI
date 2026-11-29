@@ -300,7 +300,12 @@ def test_mailbox_disconnect(auth_client):
     assert len(r.json()) == 1
     r = client.delete("/api/mailboxes/mbx_x", headers=h)
     assert r.status_code == 204
-    assert app.state.store.get_mailbox("mbx_x").status == "revoked"
+    gone = app.state.store.get_mailbox("mbx_x")
+    assert gone.status == "revoked"
+    assert not (gone.credentials_json or {}).get("token")
+    listed = client.get("/api/mailboxes", headers=h)
+    assert listed.status_code == 200
+    assert listed.json() == []
 
 
 def test_free_plan_blocks_second_mailbox(auth_client):

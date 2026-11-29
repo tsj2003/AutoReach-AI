@@ -127,10 +127,44 @@ class LinkedInVoyagerAdapter:
             return AdapterResultData.fail(f"linkedin action failed: {exc}", retryable=True)
 
         mode = str((res or {}).get("mode") or provider.mode or "")
+        http_status = int((res or {}).get("http_status") or 0)
         if mode == "dry_run_no_cookie":
             return AdapterResultData.fail(
                 "LinkedIn seat has no live cookie — reconnect LinkedIn.",
                 retryable=False,
+            )
+
+        response = (res or {}).get("response") if isinstance((res or {}).get("response"), dict) else {}
+        refusal_code = str(response.get("code") or response.get("status") or "")[:40]
+        refused = (
+            mode in {"live_voyager_fallback", "live_voyager_network_fallback"}
+            or http_status >= 400
+            or (res or {}).get("ok") is False
+        )
+        if refused:
+            if refusal_code == "PROFILE_UNRESOLVED":
+                reason = "LinkedIn could not resolve this profile, so nothing was sent."
+            elif mode == "live_voyager_network_fallback":
+                reason = "LinkedIn did not respond, so nothing was sent."
+            elif http_status >= 400:
+                reason = (
+                    f"LinkedIn refused this step (HTTP {http_status}"
+                    + (f" {refusal_code}" if refusal_code else "")
+                    + "). Nothing was sent."
+                )
+            else:
+                reason = "LinkedIn did not accept this step. Nothing was sent."
+            logger.warning(
+                "linkedin step refused job=%s step=%s mode=%s status=%s code=%s",
+                job.id,
+                step_type,
+                mode,
+                http_status,
+                refusal_code,
+            )
+            return AdapterResultData.fail(
+                reason,
+                retryable=mode == "live_voyager_network_fallback" or http_status in (429, 500, 502, 503, 504),
             )
 
         context.emit(

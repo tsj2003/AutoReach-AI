@@ -15,33 +15,30 @@ def test_gmail_mailer_is_real_gmail_adapter():
     assert GmailMailer.name == "email.gmail_mailer"
 
 
-def test_linkedin_first_sequence_skips_to_email_without_seat():
+def test_linkedin_first_sequence_collapses_to_email_in_phase_one():
     seq = [
         {"type": "visitProfile", "channel": "linkedin", "wait_days": 0},
         {"type": "invitationNote", "channel": "linkedin", "wait_days": 1},
         {"type": "email", "channel": "email", "wait_days": 4, "subject_template": "Hi {first_name}"},
     ]
-    collapsed, notes = effective_sequence(seq, has_linkedin_seat=False)
-    assert notes == ["skipped_linkedin_no_seat"]
-    assert len(collapsed) == 1
-    assert collapsed[0]["channel"] == "email"
-    assert collapsed[0]["wait_days"] == 0
-    assert not step_is_linkedin(collapsed[0])
-
-    kept, notes_with_seat = effective_sequence(seq, has_linkedin_seat=True)
-    assert notes_with_seat == []
-    assert len(kept) == 3
+    for has_seat in (False, True):
+        collapsed, notes = effective_sequence(seq, has_linkedin_seat=has_seat)
+        assert notes == ["linkedin_paused_phase_one"]
+        assert len(collapsed) == 1
+        assert collapsed[0]["channel"] == "email"
+        assert collapsed[0]["wait_days"] == 0
+        assert not step_is_linkedin(collapsed[0])
 
 
-def test_linkedin_only_sequence_synthesizes_email_fallback():
+def test_linkedin_only_sequence_does_not_invent_a_send():
     seq = [
         {"type": "invitation", "channel": "linkedin"},
         {"type": "message", "channel": "linkedin"},
     ]
-    collapsed, notes = effective_sequence(seq, has_linkedin_seat=False)
-    assert "skipped_linkedin_no_seat" in notes
-    assert "synthesized_email_fallback" in notes
-    assert collapsed[0]["channel"] == "email"
+    collapsed, notes = effective_sequence(seq, has_linkedin_seat=True)
+    assert collapsed == []
+    assert "linkedin_paused_phase_one" in notes
+    assert "linkedin_only_needs_email_step" in notes
 
 
 def _auth_client(tmp_path, monkeypatch, people):
@@ -119,7 +116,9 @@ def test_launch_enqueues_source_agent_and_writes_prospects(tmp_path, monkeypatch
     body = created.json()
     assert body["people_discovery"]["status"] == "complete"
     assert body["people_discovery"]["created"] == 2
-    assert body["sequence"][0]["type"] == "visitProfile"
+    assert body["sequence"][0]["type"] == "email"
+    assert body["sequence"][0]["channel"] == "email"
+    assert body.get("linkedin_paused") is False
     campaign_id = body["id"]
 
     summary = client.get(f"/api/contacts/summary?campaign_id={campaign_id}", headers=headers).json()

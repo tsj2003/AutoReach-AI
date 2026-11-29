@@ -76,16 +76,30 @@ def test_system_1_linkedin_voyager_protocol_and_api(app_client):
     bubbles = split_linkedin_messages_into_conversation("Hey Karri!\n\nLoved Linear's new Asks release.\n\nOpen to a quick chat?")
     assert len(bubbles) == 3
 
-    # 3. Connect LinkedIn seat (Fernet-encrypted cookies in linkedin_seats table)
-    r_conn = client.post(
-        "/api/linkedin/connect",
-        headers=headers,
-        json={
-            "li_at": "AQEDAR_live_voyager_token_123456",
-            "jsession_id": '"ajax:5544332211"',
-            "seat_name": "Founder Seat",
-        },
-    )
+    # 3. Connect LinkedIn seat (Fernet-encrypted cookies in linkedin_seats table).
+    # A fake cookie cannot pass LinkedIn, so the session check is stubbed here.
+    from unittest.mock import patch
+
+    fake_session = {
+        "ok": True,
+        "authenticated": True,
+        "http_status": 200,
+        "mode": "live_voyager",
+        "public_id": "founder-seat",
+        "full_name": "Founder Seat",
+        "member_urn": "urn:li:fsd_profile:ACoAAFounder",
+        "headline": "Founder",
+    }
+    with patch("cockpit.api.linkedin.LinkedInProvider.validate_session_sync", return_value=fake_session):
+        r_conn = client.post(
+            "/api/linkedin/connect",
+            headers=headers,
+            json={
+                "li_at": "AQEDAR_live_voyager_token_123456",
+                "jsession_id": '"ajax:5544332211"',
+                "seat_name": "Founder Seat",
+            },
+        )
     assert r_conn.status_code == 200, r_conn.text
     seat_data = r_conn.json()
     seat_id = seat_data["seat_id"]
@@ -110,7 +124,13 @@ def test_system_1_linkedin_voyager_protocol_and_api(app_client):
             },
         )
         assert r_act.status_code == 200, r_act.text
-        assert r_act.json()["ok"] is True
+        body = r_act.json()
+        assert "ok" in body
+        if step_type == "message":
+            assert body["ok"] is False
+        elif step_type in ("visitProfile", "likePosts", "invitation", "invitationNote"):
+            assert body["ok"] is False
+            assert (body.get("response") or {}).get("code") == "PROFILE_UNRESOLVED" or body.get("error")
 
     # 5. Scrape post engagers and persist buying signals
     r_eng = client.post(

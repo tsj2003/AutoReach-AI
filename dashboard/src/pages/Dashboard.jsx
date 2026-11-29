@@ -122,13 +122,6 @@ export default function Dashboard() {
       to: "/operations",
       cta: "Open Operations",
     });
-    nextSteps.push({
-      key: "linkedin",
-      title: "Optional: Connect LinkedIn",
-      body: "Needed only if your sequence includes LinkedIn steps. Without a seat, those steps skip to email.",
-      to: "/operations/linkedin",
-      cta: "LinkedIn",
-    });
   }
 
   return (

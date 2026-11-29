@@ -27,8 +27,8 @@ the connection request cannot complete (`skipInvitationAfterDays`).
 | 72h event-signal throttle | `engine/services/people_discovery.py` `EVENT_SIGNAL_THROTTLE` | **missing** as a stamp | **stamped** on `people_discovery.last_complete_at` (Launch / Find buyers still always run) |
 | Dual-axis score | `engine/signals/scoring.py`, `engine/signals/catalog.py`, Contacts UI | **exists** | **display only**. `min_lead_score` default is 0.6 (was 1.0). Copilot Approve sets `score_gate: false`. A 3% score does not block send. |
 | Waterfall enrich | `engine/enrichment/`, `cockpit/api/enrichment.py` | **exists** | **called** from Contacts enrich actions; SourceAgent also runs OSINT email resolve |
-| Campaign sequence | `engine/agents/outbound_agent.py`, wizard `DEFAULT_SEQUENCE` | **exists-but-not-called** — Launch did not POST `sequence`, so the agent fell back to a single email template while the UI showed LinkedIn-first | **called** — Launch sends the sequence; with no LinkedIn seat, LI steps collapse to the first email step immediately |
-| LinkedIn Voyager seat | `cockpit/api/linkedin.py`, `engine/dispatch/linkedin_provider.py` | **exists** | **called** only when a seat cookie exists. Otherwise skip-to-email. |
+| Campaign sequence | `engine/agents/outbound_agent.py`, wizard `DEFAULT_SEQUENCE` | **exists-but-not-called** — Launch did not POST `sequence`, so the agent fell back to a single email template while the UI showed LinkedIn-first | **called** — phase one persists and plans email only. LinkedIn steps are not scheduled, even if a seat row exists. |
+| LinkedIn Voyager seat | `cockpit/api/linkedin.py`, `engine/dispatch/linkedin_provider.py` | **exists** | **deferred** for phase one. Seat rows are kept. The product does not ask the user to connect or send LinkedIn. |
 | Mailbox send (`emailSeat`) | `engine/adapters/email_gmail_real.py` `GmailMailer`, `engine/dispatch/provider.py`, `engine/dispatch/adapter.py` | **exists-but-not-called** from Copilot Approve (approve only flipped `approved`; beat had to pick it up). Worker image lagged web. Earlier logs: missing `refresh_token` on a mailbox. | **called** — Approve executes immediately through the tenant mailbox (`to_email` on the smart router). Do not revert mailbox OAuth. |
 | Copilot Approve | `cockpit/api/campaigns.py` `POST …/approve-job`, `engine/runtime/runtime.py` `approve_job` | **exists** (state only) | **sends** now; response includes `sent` / `channel` / `error` |
 | Worker / beat | `engine/worker/celery_app.py`, Azure `attainly-worker` / `attainly-beat` | **exists** but **wrong image** vs `attainly-web` | **same image** after this deploy; queues `engine,maintenance,standard-agents` |
@@ -38,7 +38,7 @@ the connection request cannot complete (`skipInvitationAfterDays`).
 
 1. **Launch Full-Cycle Agent** creates the campaign (List), stores ICP titles/keywords/sequence, and **enqueues SourceAgent** (`kickoff_campaign_people_discovery` → Celery `engine.discover_campaign_people` when `REDIS_URL` is set; inline in tests). Cap 15–25.
 2. SourceAgent writes prospects onto **that** campaign. Contacts polls until they appear.
-3. Outbound planner skips LinkedIn steps when no Voyager seat is connected and plans the email step immediately.
+3. Outbound planner skips LinkedIn steps for phase one (seat or not) and plans email steps. A LinkedIn-only sequence does not send.
 4. Copilot **Approve** is a send: `GmailMailer` via the connected mailbox. Dual-axis score is not a gate.
 
 ## Live Azure observation (2026-10-20)
@@ -54,6 +54,6 @@ the connection request cannot complete (`skipInvitationAfterDays`).
 
 1. Open Attainly → paste a website → **Launch Full-Cycle Agent**.
 2. Open **Contacts** for that campaign. Wait for auto-found buyers (no CSV). Use **Find buyers from ICP** if the first run was queued on the old worker.
-3. Confirm a Gmail mailbox is connected (Mailboxes). LinkedIn seat is optional.
+3. Confirm a Gmail mailbox is connected (Mailboxes). Phase one is email. LinkedIn outreach is deferred to a later phase — do not connect a seat.
 4. Open the campaign **Actions** queue → **Approve**. That sends the email step through the connected mailbox. A low dual-axis score must not block it.
 5. If Approve returns an error, it is a mailbox token/health problem (reconnect Gmail), not a silent no-op.

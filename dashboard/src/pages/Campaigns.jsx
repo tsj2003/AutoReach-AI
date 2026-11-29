@@ -32,7 +32,6 @@ export default function Campaigns() {
     subject_template: "",
     body_template: "",
     agent_mode: "copilot",
-    include_linkedin_sequence: false,
   });
   const [extractedIcp, setExtractedIcp] = useState(null);
   const [err, setErr] = useState("");
@@ -122,18 +121,9 @@ export default function Campaigns() {
         auto_discover_people: true,
         discovery_cap: 20,
         reply_mode: form.agent_mode === "full_auto" ? "auto" : "hitl",
-        ...(form.include_linkedin_sequence
-          ? {
-              sequence: [
-                { kind: "VISIT_PROFILE", channel: "linkedin", wait_days: 0, label: "Visit LinkedIn Profile" },
-                { kind: "LIKE_POSTS", channel: "linkedin", wait_days: 0, label: "Like Recent Posts" },
-                { kind: "LINKEDIN_CONNECT", channel: "linkedin", wait_days: 1, label: "Connection Request" },
-                { kind: "EMAIL", channel: "email", wait_days: 2, label: "Email" },
-                { kind: "LINKEDIN_MESSAGE", channel: "linkedin", wait_days: 3, label: "LinkedIn Message" },
-              ],
-              skip_invitation_after_days: 7,
-            }
-          : {}),
+        sequence: [
+          { kind: "EMAIL", channel: "email", wait_days: 0, label: "Email" },
+        ],
       };
       const created = await api.post("/api/campaigns", payload);
       setShowForm(false);
@@ -278,14 +268,6 @@ export default function Campaigns() {
             />
             Enable AI personalization (name, company, ICP fact)
           </label>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={form.include_linkedin_sequence}
-              onChange={(e) => setForm({ ...form, include_linkedin_sequence: e.target.checked })}
-            />
-            Include LinkedIn sequence (visit → like → connect → email → DM). Requires a LinkedIn seat.
-          </label>
           <button className="btn primary">Create</button>
         </form>
       )}
@@ -304,9 +286,11 @@ export default function Campaigns() {
         </thead>
         <tbody>
           {campaigns.map((c) => {
-            const channels = Array.isArray(c.channels) && c.channels.length
-              ? c.channels
-              : ["Email"];
+            const channels = c.linkedin_paused
+              ? ["Needs email step"]
+              : (Array.isArray(c.channels) && c.channels.length
+                ? c.channels.filter((ch) => ch !== "LinkedIn")
+                : ["Email"]);
             const mode = c.execution_mode || "AI Copilot";
             return (
             <tr key={c.id}>
@@ -321,7 +305,7 @@ export default function Campaigns() {
               <td>
                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                   {channels.map((ch) => (
-                    <GradientPill key={ch} variant={ch === "LinkedIn" ? "peach" : "mint"}>
+                    <GradientPill key={ch} variant={ch === "Needs email step" ? "yellow" : "mint"}>
                       {ch}
                     </GradientPill>
                   ))}

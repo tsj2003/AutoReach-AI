@@ -37,6 +37,7 @@ class EnrichmentRequest:
     company_domain: str | None = None
     company_name: str | None = None
     full_name: str | None = None
+    linkedin_url: str | None = None
     required_fields: list[str] = field(default_factory=list)
 
 
