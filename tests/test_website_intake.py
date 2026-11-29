@@ -360,6 +360,25 @@ def test_analyze_falls_back_without_llm_or_fetch():
 
 
 # ── endpoint: auth + wiring ───────────────────────────────────────────────
+def test_description_without_url_does_not_require_a_fetch():
+    intake = analyze_website(
+        "",
+        client=_no_llm(),
+        page_html="",
+        product_blurb=(
+            "What we sell: payroll software for hospital HR teams.\n"
+            "Who buys it: HR directors at hospitals.\n"
+            "Market: United States"
+        ),
+    )
+    payload = intake.as_dict()
+    assert payload["url"] == ""
+    text = f"{payload['offer']} {payload['icp_description']} {payload['company_summary']}".lower()
+    assert "payroll" in text or "hospital" in text
+    assert "alex rivera" not in text
+    assert "emma walsh" not in text
+
+
 def test_endpoint_requires_auth():
     r = client.post("/api/onboarding/analyze-website", json={"url": "https://acme.com"})
     assert r.status_code == 401
@@ -384,3 +403,45 @@ def test_endpoint_returns_draft_for_authed_user():
     assert data["ignored_companies"] == []
     assert data["event_signal_defaults"]
     assert data["multichannel_sequence"]
+
+
+def test_endpoint_rejects_an_empty_start():
+    r = client.post("/api/onboarding/analyze-website", json={}, headers=_auth())
+    assert r.status_code == 400
+
+
+def test_preview_buyers_requires_auth():
+    r = client.post("/api/onboarding/preview-buyers", json={"job_titles": ["Founder"]})
+    assert r.status_code == 401
+
+
+def test_preview_buyers_returns_only_the_search_result():
+    from engine.services.people_discovery import DiscoveredBuyer, PeopleDiscoveryResult
+
+    result = PeopleDiscoveryResult(
+        people=[
+            DiscoveredBuyer(
+                first_name="Priya",
+                last_name="Shah",
+                full_name="Priya Shah",
+                title="Founder",
+                company="Northwind",
+                company_domain="northwind.io",
+            )
+        ],
+        status="complete",
+        message="1 buyer",
+    )
+    with patch("cockpit.api.onboarding.discover_people_for_icp", return_value=result) as mock:
+        r = client.post(
+            "/api/onboarding/preview-buyers",
+            json={"job_titles": ["Founder"], "locations": ["United States"]},
+            headers=_auth(),
+        )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["people"][0]["full_name"] == "Priya Shah"
+    assert body["found"] == 1
+    assert "alex rivera" not in r.text.lower()
+    mock.assert_called_once()
+    assert mock.call_args.kwargs["job_titles"] == ["Founder"]

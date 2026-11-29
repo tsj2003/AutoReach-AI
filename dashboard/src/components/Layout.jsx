@@ -9,10 +9,11 @@ export default function Layout() {
   // Phase one: email outreach. LinkedIn seat page is not linked.
   const nav = [
     { to: "/", label: "Dashboard", num: "01" },
-    { to: "/campaigns", label: "Campaigns", num: "02" },
-    { to: "/operations/mailboxes", label: "Mailboxes", num: "03" },
-    { to: "/operations", label: "Operations", num: "04" },
-    { to: "/billing", label: "Billing", num: "05" },
+    { to: "/explore", label: "Find leads", num: "02" },
+    { to: "/campaigns", label: "Campaigns", num: "03" },
+    { to: "/operations/mailboxes", label: "Mailboxes", num: "04" },
+    { to: "/operations", label: "Operations", num: "05" },
+    { to: "/billing", label: "Billing", num: "06" },
   ];
   return (
     <div className="shell">

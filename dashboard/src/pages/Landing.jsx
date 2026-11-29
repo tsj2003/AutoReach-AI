@@ -152,10 +152,15 @@ export default function Landing() {
     } catch (_) {}
     const encoded = encodeURIComponent(cleaned);
     if (user) {
-      navigate(`/?onboarding_website=${encoded}`);
+      navigate(`/explore?website=${encoded}`);
     } else {
       navigate(`/signup?onboarding_website=${encoded}`);
     }
+  }
+
+  function openDescribe() {
+    if (user) navigate("/explore?describe=1");
+    else navigate("/signup?describe=1");
   }
 
   function handleHeroSubmit(e) {
@@ -328,6 +333,9 @@ export default function Landing() {
                 Launch my agent for free
               </button>
             </form>
+            <button type="button" className="btn small" style={{ marginTop: 10 }} onClick={openDescribe}>
+              I don't have a website
+            </button>
 
             {/* Product Capability Highlights */}
             <div className="gb-hero-proof" style={{ gap: 8, flexWrap: "wrap", justifyContent: "center" }}>

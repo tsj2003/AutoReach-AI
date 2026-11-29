@@ -64,6 +64,10 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
   const [err, setErr] = useState("");
 
   const [productBlurb, setProductBlurb] = useState("");
+  const [noWebsite, setNoWebsite] = useState(false);
+  const [sells, setSells] = useState("");
+  const [buyersWho, setBuyersWho] = useState("");
+  const [market, setMarket] = useState("");
   const [draft, setDraft] = useState({
     company_name: "",
     summary: "",
@@ -97,16 +101,20 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
 
   async function analyzeSite(urlToRead) {
     const target = (urlToRead || websiteUrl || "").trim();
-    if (!target || target === "https://") {
-      setErr("Please enter your company website URL.");
+    const described = [sells, buyersWho, market, productBlurb].some((v) => v.trim());
+    if ((!target || target === "https://") && !described) {
+      setErr("Paste your website, or describe what you sell.");
       return;
     }
     setErr("");
     setAnalyzing(true);
     try {
       const res = await api.post("/api/onboarding/analyze-website", {
-        url: target,
+        url: !target || target === "https://" ? "" : target,
         product_blurb: productBlurb.trim(),
+        sells: sells.trim(),
+        buyers: buyersWho.trim(),
+        market: market.trim(),
       });
       const titles = [
         ...(Array.isArray(res.job_titles)
@@ -314,6 +322,30 @@ export default function OnboardingWizard({ onComplete, onSkip }) {
                   style={{ marginTop: 4, width: "100%", padding: "7px 10px", fontSize: 13 }}
                 />
               </label>
+
+              <button
+                type="button"
+                className="ob-skip"
+                onClick={() => setNoWebsite((v) => !v)}
+              >
+                {noWebsite ? "I have a website" : "I don't have a website"}
+              </button>
+              {noWebsite && (
+                <div style={{ marginBottom: 12 }}>
+                  <label className="auth-label" style={{ fontSize: 12, display: "block" }}>
+                    What do you sell?
+                    <textarea rows={2} value={sells} onChange={(e) => setSells(e.target.value)} style={{ marginTop: 4, width: "100%" }} />
+                  </label>
+                  <label className="auth-label" style={{ fontSize: 12, display: "block" }}>
+                    Who buys it?
+                    <textarea rows={2} value={buyersWho} onChange={(e) => setBuyersWho(e.target.value)} style={{ marginTop: 4, width: "100%" }} />
+                  </label>
+                  <label className="auth-label" style={{ fontSize: 12, display: "block" }}>
+                    Which market?
+                    <input value={market} onChange={(e) => setMarket(e.target.value)} style={{ marginTop: 4, width: "100%" }} />
+                  </label>
+                </div>
+              )}
 
               <p className="muted small" style={{ marginTop: -8 }}>
                 Use your own site. Analyzing another company’s website does not create their customers in your workspace.

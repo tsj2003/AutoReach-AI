@@ -6,6 +6,7 @@ import Signup from "./pages/Signup.jsx";
 import Landing from "./pages/Landing.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import Campaigns from "./pages/Campaigns.jsx";
+import Explore from "./pages/Explore.jsx";
 import CampaignDetail from "./pages/CampaignDetail.jsx";
 import Contacts from "./pages/Contacts.jsx";
 import Inbox from "./pages/Inbox.jsx";
@@ -40,6 +41,7 @@ export default function App() {
         }
       >
         <Route index element={<Dashboard />} />
+        <Route path="explore" element={<Explore />} />
         <Route path="campaigns" element={<Campaigns />} />
         <Route path="campaigns/:id" element={<CampaignDetail />} />
         <Route path="campaigns/:id/contacts" element={<Contacts />} />

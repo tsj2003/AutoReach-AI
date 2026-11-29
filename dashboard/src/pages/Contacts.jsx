@@ -103,6 +103,7 @@ export default function Contacts() {
     ((summary?.total ?? rows.length) === 0 &&
       discoveryStatus !== "needs_icp" &&
       discoveryStatus !== "empty" &&
+      discoveryStatus !== "not_configured" &&
       discoveryStatus !== "error" &&
       !discoveryTimedOut);
 
@@ -350,7 +351,7 @@ export default function Contacts() {
           onClick={() => setActiveTab("directory")}
         >
           <CornerBrackets variant="diagonal" size={6} color={activeTab === "directory" ? "#FFF" : "#0A0A0A"} offset={-1} />
-          🔍 B2B Lead &amp; Company Directory (50M+ Profiles)
+          Lead directory
         </button>
       </div>
 
@@ -366,17 +367,18 @@ export default function Contacts() {
               Buyer search stalled before it could finish. Click Find buyers from ICP to try again. CSV is not required.
             </div>
           )}
-          {(discoveryStatus === "empty" || discoveryStatus === "needs_icp") && rows.length === 0 && !discoveryBusy && (
+          {(discoveryStatus === "empty" || discoveryStatus === "needs_icp" || discoveryStatus === "not_configured") && rows.length === 0 && !discoveryBusy && (
             <div className="notice" style={{ marginBottom: 14, background: "#FFF6E8", border: "1px solid #E8C48A" }}>
               {discovery?.message || "No buyers found yet. Add a product blurb or job titles, then click Find buyers from ICP."}
             </div>
           )}
           {discoveryStatus === "complete" && (
             <div className="notice notice-good" style={{ marginBottom: 14 }}>
-              Found {discovery?.created ?? discovery?.found ?? rows.length} buyers from public people search.
-              {(discovery?.with_email ?? 0) > 0
-                ? ` ${discovery.with_email} have an email; others keep their LinkedIn URL until OSINT finds one.`
-                : " LinkedIn URLs are saved; emails appear when OSINT finds them."}
+              {discovery?.message
+                || `Found ${discovery?.created ?? discovery?.found ?? rows.length} buyers.`}
+              {!discovery?.message && (discovery?.with_email ?? 0) > 0
+                ? ` ${discovery.with_email} have an email.`
+                : ""}
             </div>
           )}
           {summary && (

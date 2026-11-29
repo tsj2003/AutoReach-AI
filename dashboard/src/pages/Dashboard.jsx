@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../api/client.js";
 import { useAuth } from "../contexts/AuthContext.jsx";
 import OnboardingWizard from "../components/OnboardingWizard.jsx";
@@ -16,6 +16,7 @@ function money(cents) {
 
 export default function Dashboard() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const [data, setData] = useState(null);
   const [usage, setUsage] = useState(null);
@@ -39,18 +40,14 @@ export default function Dashboard() {
   }
 
   useEffect(() => {
-    load().then((d) => {
-      if (!d || !dismissKey) return;
-      const dismissed = localStorage.getItem(dismissKey);
-      const hasOnboardingSite =
-        localStorage.getItem("onboarding_website") ||
-        sessionStorage.getItem("onboarding_website");
-      if (((d.campaigns || []).length === 0 && !dismissed) || hasOnboardingSite) {
-        setShowWizard(true);
-      }
-    });
+    const queuedSite = searchParams.get("onboarding_website");
+    if (queuedSite) {
+      navigate(`/explore?website=${encodeURIComponent(queuedSite)}`, { replace: true });
+      return;
+    }
+    load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dismissKey]);
+  }, [dismissKey, searchParams]);
 
   function finishWizard(created) {
     if (dismissKey) localStorage.setItem(dismissKey, "1");

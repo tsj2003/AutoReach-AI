@@ -554,3 +554,93 @@ def test_find_buyers_starts_in_process_instead_of_the_tick_queue(monkeypatch):
         store, tenant_id="ten_1", campaign_id="eng_find", cap=20
     )
     assert spawned["campaign_id"] == "eng_find"
+
+
+def test_apollo_search_keeps_returned_people_and_drops_blank_rows():
+    from engine.enrichment.providers import ApolloProvider
+
+    def http_search(url, body, headers):
+        assert "mixed_people/api_search" in url
+        assert body["person_titles"] == ["VP Sales"]
+        assert headers["x-api-key"] == "test-key"
+        return {
+            "people": [
+                {
+                    "id": "p1",
+                    "first_name": "Priya",
+                    "last_name_obfuscated": "R***",
+                    "title": "VP Sales",
+                    "organization": {"name": "Northwind", "primary_domain": "northwind.io"},
+                    "city": "Austin",
+                    "state": "Texas",
+                    "country": "United States",
+                },
+                {"id": "", "first_name": ""},
+            ]
+        }
+
+    result = ApolloProvider(api_key="test-key", http_search=http_search).search_people(
+        job_titles=["VP Sales"],
+        industries=["software"],
+        locations=["United States"],
+        max_results=10,
+    )
+    assert result["status"] == "complete"
+    assert len(result["people"]) == 1
+    assert result["people"][0]["apollo_id"] == "p1"
+    assert result["people"][0]["company_domain"] == "northwind.io"
+    assert result["people"][0]["last_name"] == "R***"
+
+
+def test_apollo_search_missing_key_returns_no_people():
+    from engine.enrichment.providers import ApolloProvider
+
+    result = ApolloProvider(api_key="").search_people(job_titles=["VP Sales"])
+    assert result["status"] == "not_configured"
+    assert result["people"] == []
+
+
+def test_discover_uses_injected_search_and_does_not_invent_a_second_person():
+    def search(**kwargs):
+        assert kwargs["job_titles"] == ["VP Sales"]
+        return {
+            "status": "complete",
+            "message": "Found 1 buyers from Apollo.",
+            "people": [
+                {
+                    "first_name": "Priya",
+                    "last_name": "Rao",
+                    "full_name": "Priya Rao",
+                    "title": "VP Sales",
+                    "company_name": "Northwind",
+                    "company_domain": "northwind.io",
+                    "apollo_id": "p1",
+                    "linkedin_url": "",
+                    "discovery_source": "apollo_people_search",
+                }
+            ],
+        }
+
+    result = discover_people_for_icp(
+        job_titles=["VP Sales"],
+        people_search=search,
+        resolve_emails=False,
+        crawl_team_pages=False,
+    )
+    assert result.status == "complete"
+    assert [p.full_name for p in result.people] == ["Priya Rao"]
+    assert "alex rivera" not in result.people[0].full_name.lower()
+
+
+def test_discover_not_connected_stays_empty():
+    def search(**kwargs):
+        return {"status": "not_configured", "people": [], "message": "Lead search is not connected."}
+
+    result = discover_people_for_icp(
+        job_titles=["VP Sales"],
+        people_search=search,
+        resolve_emails=False,
+    )
+    assert result.status == "not_configured"
+    assert result.people == []
+    assert "not connected" in result.message.lower()

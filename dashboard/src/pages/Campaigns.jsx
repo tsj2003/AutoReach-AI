@@ -36,17 +36,31 @@ export default function Campaigns() {
   const [extractedIcp, setExtractedIcp] = useState(null);
   const [err, setErr] = useState("");
   const [websiteUrl, setWebsiteUrl] = useState("");
+  const [noWebsite, setNoWebsite] = useState(false);
+  const [sells, setSells] = useState("");
+  const [buyersWho, setBuyersWho] = useState("");
+  const [market, setMarket] = useState("");
+  const [reviewed, setReviewed] = useState(false);
   const [autofilling, setAutofilling] = useState(false);
   const [autofillNote, setAutofillNote] = useState("");
   const [usage, setUsage] = useState(null);
 
   async function autofillFromWebsite() {
-    if (!websiteUrl.trim()) return;
+    const url = noWebsite ? "" : websiteUrl.trim();
+    if (!url && !(sells.trim() || buyersWho.trim() || market.trim())) {
+      setErr("Paste a website, or describe what you sell.");
+      return;
+    }
     setAutofilling(true);
     setAutofillNote("");
     setErr("");
     try {
-      const d = await api.post("/api/onboarding/analyze-website", { url: websiteUrl.trim() });
+      const d = await api.post("/api/onboarding/analyze-website", {
+        url,
+        sells: sells.trim(),
+        buyers: buyersWho.trim(),
+        market: market.trim(),
+      });
       setForm((f) => ({
         ...f,
         customer_name: d.company_name || f.customer_name,
@@ -72,12 +86,11 @@ export default function Campaigns() {
         status: d.status || "",
         need_more_input: d.need_more_input || "",
       });
+      setReviewed(true);
       setAutofillNote(
         d.status === "low_evidence"
-          ? (d.need_more_input || "Not enough page evidence — add a marketing URL or product blurb.")
-          : d.source === "llm"
-            ? "Drafted from your website — review extracted ICP & signals, then launch."
-            : "Website analyzed from on-page evidence — review ICP & signals, then launch."
+          ? (d.need_more_input || "Not enough to name buyers yet. Edit the rows below, then launch.")
+          : "Review who you sell to, then launch. Nothing is emailed until you approve a draft."
       );
     } catch (e) {
       setErr(e.message);
@@ -177,7 +190,8 @@ export default function Campaigns() {
               return;
             }
             setErr("");
-            setShowForm(!showForm);
+            navigate("/explore");
+            return;
           }}
         >
           {showForm ? "Cancel" : "+ New campaign"}
@@ -198,77 +212,82 @@ export default function Campaigns() {
           <div className="autofill" style={{ background: "#F5F4F3", padding: 16, border: "var(--gb-hairline)", marginBottom: 16 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
               <PulseDot size={10} />
-              <strong style={{ fontSize: 13.5 }}>⚡ 3-Minute Setup — Paste your website</strong>
+              <strong style={{ fontSize: 13.5 }}>Find buyers</strong>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            {!noWebsite && (
               <input
                 value={websiteUrl}
                 onChange={(e) => setWebsiteUrl(e.target.value)}
-                placeholder="https://yourcompany.com"
-                style={{ flex: 1, marginTop: 0, background: "#FFF" }}
+                placeholder="Paste your website, e.g. yourcompany.com"
+                style={{ width: "100%", marginTop: 0, background: "#FFF" }}
               />
+            )}
+            {noWebsite && (
+              <div>
+                <label>What do you sell?<textarea rows="2" value={sells} onChange={(e) => setSells(e.target.value)} /></label>
+                <label>Who buys it?<textarea rows="2" value={buyersWho} onChange={(e) => setBuyersWho(e.target.value)} /></label>
+                <label>Which market?<input value={market} onChange={(e) => setMarket(e.target.value)} placeholder="Country, city, or industry" /></label>
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 10 }}>
               <button type="button" className="gb-dark-btn" disabled={autofilling} onClick={autofillFromWebsite}>
-                {autofilling ? "Reading your site…" : "Auto-fill from website"}
+                {autofilling ? "Reading…" : "Find my leads"}
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  setNoWebsite((v) => !v);
+                  setReviewed(false);
+                }}
+              >
+                {noWebsite ? "I have a website" : "I don't have a website"}
               </button>
             </div>
             {autofillNote && <p className="notice">{autofillNote}</p>}
-            {extractedIcp && (
-              <div style={{ marginTop: 12, display: "flex", flexWrap: "wrap", gap: 6 }}>
-                {extractedIcp.target_job_titles.map((t) => (
-                  <GradientPill key={t} variant="yellow">{t}</GradientPill>
-                ))}
-                {extractedIcp.target_industries.map((i) => (
-                  <GradientPill key={i} variant="peach">{i}</GradientPill>
-                ))}
-                {extractedIcp.signals.map((s) => (
-                  <GradientPill key={s} variant="mint">{s}</GradientPill>
-                ))}
-              </div>
-            )}
           </div>
 
-          <div className="row2">
-            <label>
-              Customer / Agent name
-              <input value={form.customer_name} onChange={upd("customer_name")} required />
-            </label>
-            <label>
-              Autonomy Mode
-              <select
-                value={form.agent_mode}
-                onChange={(e) => setForm({ ...form, agent_mode: e.target.value })}
-                style={{ display: "block", width: "100%", marginTop: 4, padding: "8px 10px", border: "var(--gb-hairline)", borderRadius: 6, background: "#F5F4F3" }}
-              >
-                <option value="copilot">🛡️ AI Copilot (Approve before send)</option>
-                <option value="full_auto">⚡ Full Auto (24/7 Autonomous)</option>
-              </select>
-            </label>
-          </div>
+          {reviewed && (
+            <>
+              <label>
+                Campaign name
+                <input value={form.customer_name} onChange={upd("customer_name")} required />
+              </label>
+              <label>What you sell<textarea rows="2" value={form.offer} onChange={upd("offer")} required /></label>
+              <label>Who buys<textarea rows="2" value={form.icp_description} onChange={upd("icp_description")} required /></label>
+              <label>
+                Titles
+                <input
+                  value={(extractedIcp?.target_job_titles || []).join(", ")}
+                  onChange={(e) => setExtractedIcp((prev) => ({
+                    ...(prev || {}),
+                    target_job_titles: e.target.value.split(",").map((v) => v.trim()).filter(Boolean),
+                  }))}
+                />
+              </label>
+              <label>
+                Where
+                <input
+                  value={(extractedIcp?.target_locations || []).join(", ")}
+                  onChange={(e) => setExtractedIcp((prev) => ({
+                    ...(prev || {}),
+                    target_locations: e.target.value.split(",").map((v) => v.trim()).filter(Boolean),
+                  }))}
+                />
+              </label>
+              <p className="muted small">Launch searches for these buyers. You approve every email before it sends.</p>
+              <button className="btn primary">Launch</button>
+            </>
+          )}
 
-          <label>Offer<textarea rows="2" value={form.offer} onChange={upd("offer")} required /></label>
-          <label>ICP description<textarea rows="2" value={form.icp_description} onChange={upd("icp_description")} required /></label>
-          <label>Client cure<textarea rows="2" value={form.client_cure} onChange={upd("client_cure")} placeholder="The specific pain this offer solves right now" /></label>
-          <label>Allowed signal types<input value={form.allowed_signal_types} onChange={upd("allowed_signal_types")} placeholder="funding_round, hiring_surge, SEARCH_KEYWORD, WEBSITE_VISITOR" /></label>
-          <label>First email subject<input value={form.subject_template} onChange={upd("subject_template")} placeholder="Quick question for {first_name}" /></label>
-          <label>First email body<textarea rows="3" value={form.body_template} onChange={upd("body_template")} placeholder="Optional — from website autofill" /></label>
-          <label>Booking URL<input value={form.booking_url} onChange={upd("booking_url")} placeholder="https://cal.com/you" /></label>
-          <div className="row3">
-            <label>Meeting target<input type="number" value={form.monthly_meeting_target} onChange={upd("monthly_meeting_target", true)} /></label>
-            <label>Price/meeting (cents)<input type="number" value={form.price_per_outcome_cents} onChange={upd("price_per_outcome_cents", true)} /></label>
-            <label>Monthly budget (cents)<input type="number" value={form.monthly_budget_cents} onChange={upd("monthly_budget_cents", true)} /></label>
-          </div>
-          <div className="row3">
-            <label>HITL threshold<input type="number" value={form.hitl_threshold} onChange={upd("hitl_threshold", true)} /></label>
-          </div>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={form.personalize_enabled}
-              onChange={(e) => setForm({ ...form, personalize_enabled: e.target.checked })}
-            />
-            Enable AI personalization (name, company, ICP fact)
-          </label>
-          <button className="btn primary">Create</button>
+          <details style={{ marginTop: 14 }}>
+            <summary>Advanced</summary>
+            <label>Client cure<textarea rows="2" value={form.client_cure} onChange={upd("client_cure")} /></label>
+            <label>First email subject<input value={form.subject_template} onChange={upd("subject_template")} /></label>
+            <label>First email body<textarea rows="3" value={form.body_template} onChange={upd("body_template")} /></label>
+            <label>Booking URL<input value={form.booking_url} onChange={upd("booking_url")} placeholder="https://cal.com/you" /></label>
+            <label>Allowed signal types<input value={form.allowed_signal_types} onChange={upd("allowed_signal_types")} /></label>
+          </details>
         </form>
       )}
 

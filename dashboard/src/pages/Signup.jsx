@@ -46,7 +46,13 @@ export default function Signup() {
     setBusy(true);
     try {
       await signup(form.email.trim(), form.password, form.full_name, form.company_name);
-      nav(onboardingWebsite ? `/campaigns?onboarding_website=${encodeURIComponent(onboardingWebsite)}` : "/");
+      if (onboardingWebsite) {
+        nav(`/explore?website=${encodeURIComponent(onboardingWebsite)}`);
+      } else if (searchParams.get("describe") === "1") {
+        nav("/explore?describe=1");
+      } else {
+        nav("/");
+      }
     } catch (e) {
       setErr(e.message);
     } finally {

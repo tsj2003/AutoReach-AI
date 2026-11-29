@@ -32,7 +32,10 @@ NEEDS_ICP_MESSAGE = (
     "No buyer titles or keywords yet. Add a product blurb or job titles, then find buyers."
 )
 EMPTY_MESSAGE = (
-    "No public buyers matched this ICP. Add a product blurb or titles and try again."
+    "No buyers matched this ICP. Edit the titles or location and search again."
+)
+NOT_CONNECTED_MESSAGE = (
+    "Lead search is not connected. Add APOLLO_API_KEY to search buyers by title, industry, and location."
 )
 RUNNING_MESSAGE = "Finding buyers from your ICP…"
 # A queued/running stamp older than this is a dead job (worker restart or a
@@ -74,7 +77,7 @@ class DiscoveredBuyer:
 class PeopleDiscoveryResult:
     people: List[DiscoveredBuyer] = field(default_factory=list)
     queries: List[str] = field(default_factory=list)
-    status: str = "empty"  # needs_icp | empty | complete | error
+    status: str = "empty"  # needs_icp | empty | complete | error | not_configured
     message: str = EMPTY_MESSAGE
     cap: int = FIRST_RUN_CAP
 
@@ -134,16 +137,19 @@ def _usable_osint_email(result: Any) -> str:
 
 def _buyer_from_raw(raw: Dict[str, Any]) -> Optional[DiscoveredBuyer]:
     linkedin_url = str(raw.get("linkedin_url") or "").strip()
+    apollo_id = str(raw.get("apollo_id") or "").strip()
     full_name = str(raw.get("full_name") or "").strip()
     first_name = str(raw.get("first_name") or "").strip()
     last_name = str(raw.get("last_name") or "").strip()
     if not first_name and full_name:
         parts = [p for p in full_name.split() if p]
         first_name = parts[0] if parts else ""
-        last_name = parts[-1] if len(parts) > 1 else ""
+        last_name = parts[-1] if len(parts) > 1 else last_name
     if not full_name:
         full_name = f"{first_name} {last_name}".strip()
-    if not linkedin_url or not first_name or not last_name:
+    if not first_name or not full_name:
+        return None
+    if not linkedin_url and not apollo_id:
         return None
     title = str(raw.get("title") or "").strip()
     company = str(raw.get("company_name") or raw.get("company") or "").strip()
@@ -216,6 +222,70 @@ def _people_from_team_pages(
     return found
 
 
+def _licensed_people_search(
+    *,
+    people_search: Any,
+    job_titles: List[str],
+    industries: List[str],
+    locations: List[str],
+    keywords: List[str],
+    cap: int,
+    resolve_emails: bool,
+) -> PeopleDiscoveryResult:
+    """Apollo (or an injected search) is the lead list. Public-web scraping is not this path."""
+    search = people_search
+    if search is None:
+        from engine.enrichment.providers import ApolloProvider
+
+        search = ApolloProvider().search_people
+    try:
+        found = search(
+            job_titles=job_titles,
+            industries=industries,
+            locations=locations,
+            keywords=keywords,
+            max_results=cap,
+        )
+    except Exception:
+        logger.exception("licensed people search failed")
+        return PeopleDiscoveryResult(
+            status="error",
+            message="Lead search failed before it returned anyone.",
+            cap=cap,
+        )
+    found = found or {}
+    status = str(found.get("status") or "empty")
+    message = str(found.get("message") or EMPTY_MESSAGE)
+    if status in {"not_configured", "error", "needs_icp"}:
+        return PeopleDiscoveryResult(status=status, message=message, cap=cap)
+    buyers: List[DiscoveredBuyer] = []
+    seen: set[str] = set()
+    for raw in found.get("people") or []:
+        buyer = _buyer_from_raw(raw if isinstance(raw, dict) else {})
+        if not buyer:
+            continue
+        key = buyer.linkedin_url or f"{buyer.full_name}|{buyer.company_domain}|{buyer.email}"
+        if key in seen:
+            continue
+        seen.add(key)
+        buyers.append(buyer)
+        if len(buyers) >= cap:
+            break
+    if resolve_emails and buyers:
+        _fill_emails_from_licensed_providers(buyers)
+    if not buyers:
+        return PeopleDiscoveryResult(status="empty", message=message or EMPTY_MESSAGE, cap=cap)
+    with_email = sum(1 for buyer in buyers if buyer.email)
+    if with_email and "work email" not in message.lower():
+        message = f"{message} {with_email} have a work email."
+    return PeopleDiscoveryResult(
+        people=buyers,
+        status="complete",
+        message=message,
+        cap=cap,
+    )
+
+
 def _fill_emails_from_licensed_providers(buyers: List[DiscoveredBuyer]) -> int:
     """Ask Hunter, Apollo, Prospeo, then ZoomInfo. Save an address only when one of them returns it."""
     pending = [b for b in buyers if not b.email and (b.company_domain or b.linkedin_url)]
@@ -265,6 +335,7 @@ def discover_people_for_icp(
     exclude_domain: str = "",
     max_results: int = FIRST_RUN_CAP,
     spider: Any = None,
+    people_search: Any = None,
     resolve_emails: bool = True,
     crawl_team_pages: bool = True,
     email_finder: Callable[..., Any] = find_and_verify_email,
@@ -282,18 +353,25 @@ def discover_people_for_icp(
     if not titles and not keywords and not industries:
         return PeopleDiscoveryResult(status="needs_icp", message=NEEDS_ICP_MESSAGE, cap=cap)
 
+    if spider is None:
+        if os.getenv("PYTEST_CURRENT_TEST") and people_search is None:
+            # Never call Apollo or the public web inside pytest unless a test injects a source.
+            return PeopleDiscoveryResult(status="empty", message=EMPTY_MESSAGE, cap=cap)
+        licensed = _licensed_people_search(
+            people_search=people_search,
+            job_titles=titles,
+            industries=industries,
+            locations=locations,
+            keywords=keywords,
+            cap=cap,
+            resolve_emails=resolve_emails and not os.getenv("PYTEST_CURRENT_TEST"),
+        )
+        return licensed
+
     if os.getenv("PYTEST_CURRENT_TEST"):
         crawl_team_pages = False
         if email_finder is find_and_verify_email:
             resolve_emails = False
-        if spider is None:
-            # Never dork the public web inside pytest unless a test injects a spider.
-            return PeopleDiscoveryResult(status="empty", message=EMPTY_MESSAGE, cap=cap)
-
-    if spider is None:
-        from engine.services.apollo_spider_engine import ApolloSpiderEngine
-
-        spider = ApolloSpiderEngine(store=None)
 
     raw_hits: List[Dict[str, Any]] = []
     if hasattr(spider, "discover_icp_people"):

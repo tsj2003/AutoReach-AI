@@ -678,17 +678,63 @@ def _usable_provider_email(value: Any) -> str:
     return email
 
 
+def _apollo_person_raw(person: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep only fields Apollo actually returned. Skip a row with no name and no id."""
+    org = person.get("organization") if isinstance(person.get("organization"), dict) else {}
+    first = str(person.get("first_name") or "").strip()
+    last = str(person.get("last_name") or person.get("last_name_obfuscated") or "").strip()
+    full = str(person.get("name") or f"{first} {last}").strip()
+    apollo_id = str(person.get("id") or "").strip()
+    if not first and full:
+        parts = [p for p in full.split() if p]
+        first = parts[0] if parts else ""
+        if not last and len(parts) > 1:
+            last = parts[-1]
+    if not first or not (apollo_id or person.get("linkedin_url")):
+        return None
+    domain = str(org.get("primary_domain") or person.get("organization_domain") or "").strip()
+    company = str(org.get("name") or person.get("organization_name") or "").strip()
+    location = ", ".join(
+        str(part).strip()
+        for part in (person.get("city"), person.get("state"), person.get("country"))
+        if str(part or "").strip()
+    )
+    email = person.get("email")
+    return {
+        "first_name": first,
+        "last_name": last,
+        "full_name": full or first,
+        "title": str(person.get("title") or "").strip(),
+        "company_name": company,
+        "company_domain": domain,
+        "location": location,
+        "linkedin_url": str(person.get("linkedin_url") or "").strip(),
+        "apollo_id": apollo_id,
+        "email": email.strip().lower() if isinstance(email, str) else "",
+        "discovery_source": "apollo_people_search",
+    }
+
+
 class ApolloProvider:
-    """Apollo people match. Sends name + domain or LinkedIn URL. Saves an email only when Apollo returns one."""
+    """Apollo people match, plus people search by title, industry, and location.
+
+    Match finds an email for a person we already have. Search is the lead list.
+    An email is saved only when Apollo returns one.
+    """
 
     provider_id = "apollo"
     _URL = "https://api.apollo.io/api/v1/people/match"
+    _SEARCH_URL = "https://api.apollo.io/api/v1/mixed_people/api_search"
+    NOT_CONNECTED = (
+        "Lead search is not connected. Add APOLLO_API_KEY to search buyers by title, industry, and location."
+    )
 
-    def __init__(self, *, api_key: str | None = None, http_post=None) -> None:
+    def __init__(self, *, api_key: str | None = None, http_post=None, http_search=None) -> None:
         import os
 
         self._api_key = (api_key if api_key is not None else os.getenv("APOLLO_API_KEY", "")).strip()
         self._http_post = http_post
+        self._http_search = http_search
 
     def capabilities(self) -> EnrichmentCapabilities:
         return EnrichmentCapabilities(
@@ -768,6 +814,57 @@ class ApolloProvider:
             provenance={"provider": "apollo", "match_confidence": confidence_label or "unspecified"},
         )
 
+    def search_people(
+        self,
+        *,
+        job_titles: list[str] | None = None,
+        industries: list[str] | None = None,
+        locations: list[str] | None = None,
+        keywords: list[str] | None = None,
+        max_results: int = 25,
+    ) -> dict[str, Any]:
+        """Search Apollo's people index. Returns status, message, and raw people. Never invents a row."""
+        titles = [t.strip() for t in (job_titles or []) if str(t).strip()][:10]
+        places = [t.strip() for t in (locations or []) if str(t).strip()][:10]
+        words = [t.strip() for t in [*(keywords or []), *(industries or [])] if str(t).strip()][:10]
+        if not self._api_key:
+            return {"status": "not_configured", "people": [], "message": self.NOT_CONNECTED}
+        body: dict[str, Any] = {
+            "page": 1,
+            "per_page": max(1, min(int(max_results or 25), 25)),
+            "include_similar_titles": True,
+        }
+        if titles:
+            body["person_titles"] = titles
+        if places:
+            body["person_locations"] = places
+        if words:
+            body["q_keywords"] = " ".join(words)[:300]
+        try:
+            data = self._post_json(self._SEARCH_URL, body)
+        except Exception as exc:
+            return {
+                "status": "error",
+                "people": [],
+                "message": f"Apollo people search failed: {str(exc)[:180]}",
+            }
+        rows = data.get("people") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            rows = data.get("contacts") if isinstance(data, dict) else None
+        people = [_apollo_person_raw(p) for p in (rows or []) if isinstance(p, dict)]
+        people = [p for p in people if p]
+        if not people:
+            return {
+                "status": "empty",
+                "people": [],
+                "message": "Apollo returned no buyers for this ICP. Edit the titles or location and search again.",
+            }
+        return {
+            "status": "complete",
+            "people": people,
+            "message": f"Found {len(people)} buyers from Apollo.",
+        }
+
     def _post(self, params: dict[str, str]) -> dict[str, Any]:
         headers = {"x-api-key": self._api_key, "Content-Type": "application/json", "Cache-Control": "no-cache"}
         if self._http_post is not None:
@@ -780,6 +877,20 @@ class ApolloProvider:
                 raise RuntimeError(f"apollo {resp.status_code} unauthorized")
             resp.raise_for_status()
             return resp.json()
+
+    def _post_json(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        headers = {"x-api-key": self._api_key, "Content-Type": "application/json", "Cache-Control": "no-cache"}
+        if self._http_search is not None:
+            return self._http_search(url, body, headers)
+        import httpx
+
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, json=body, headers=headers)
+            if resp.status_code in (401, 403):
+                raise RuntimeError(f"apollo {resp.status_code} unauthorized")
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
 
 
 class ProspeoProvider:
