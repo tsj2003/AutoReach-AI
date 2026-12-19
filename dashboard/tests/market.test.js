@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { changes, criteria, label, readSaved, snapshot } from "../src/market/watch.js";
+import { hiringBrief, hiringOptions } from "../src/market/brief.js";
 import {
   compareSegments, day, defaultDraft, initialFilter, interpret, jobs, matchesFor, payload,
   preview, projects, readSheet, search, selection, technology,
@@ -77,6 +78,51 @@ test("the AI shortcut requires a related source topic for every result in both p
         r.topics.some((t) => /\b(ai|artificial intelligence)\b/i.test(t)))));
     }
   }
+});
+
+test("company and hiring evidence stay independent with explicit, limited alternatives", () => {
+  const briefing = hiringBrief("B2B SaaS in the US hiring their first sales leader", "technology", []);
+  assert.deepEqual(briefing.company, { ...initialFilter, terms: "b2b saas", place: "United States" });
+  assert.deepEqual(briefing.job, { ...initialFilter, terms: "sales leader" });
+  assert.equal(briefing.role, "Sales");
+  assert.equal(briefing.firstHire, true);
+  const options = hiringOptions(briefing);
+  assert.deepEqual(options.map(({ filters }) => [filters.terms, filters.place]),
+    [["sales leader", ""], ["sales", "United States"]]);
+  const other = hiringBrief("AI companies in Germany hiring software engineers in France excluding banks", "technology", []);
+  assert.equal(other.role, "Software engineer");
+  assert.equal(other.job.place, "France");
+  assert.equal(other.company.place, "Germany");
+  assert.equal(other.company.exclude, "banks");
+  assert.equal(other.job.exclude, "banks");
+  assert.equal(other.firstHire, false);
+  assert.equal(hiringOptions(other).length, 1);
+  assert.equal(hiringBrief("hiring.ai", "technology", []), null);
+  assert.equal(hiringBrief("hiring sales in the US", "technology", []), null);
+  assert.equal(hiringBrief("Fintech except hiring agencies", "technology", []), null);
+  assert.equal(hiringBrief("Fintech hiring sales", "csv", []), null);
+});
+
+test("split research preserves dates, SMEs, domain exclusions and size requirements", () => {
+  const eu = hiringBrief("Renewable energy SMEs in Spain hiring sales in the past 30 days without studio.ai", "cordis", []);
+  assert.equal(eu.source, "cordis");
+  assert.equal(eu.company.small, true);
+  assert.equal(eu.company.terms, "renewable energy");
+  assert.equal(eu.company.exclude, "studio.ai");
+  assert.equal(eu.job.window, "30");
+  assert.equal(eu.job.place, "");
+  assert.equal(eu.job.exclude, "studio.ai");
+  const large = hiringBrief("Fintech with 50–200 employees hiring data scientists", "technology", []);
+  assert.equal(large.source, "csv");
+  assert.equal(large.company.min, "50");
+  assert.equal(large.company.max, "200");
+  assert.equal(large.company.terms, "fintech");
+  assert.equal(large.job.terms, "data scientists");
+  assert.equal(large.role, "All roles");
+  const sales = hiringBrief("studio.ai hiring sales", "hiring", []);
+  assert.equal(sales.company.terms, "studio.ai");
+  assert.equal(sales.source, "technology");
+  assert.equal(hiringOptions(sales).length, 1);
 });
 
 test("compare the union instead of summing overlapping companies", () => {

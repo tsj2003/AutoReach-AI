@@ -75,6 +75,88 @@ test("company discovery works anonymously, filters by real projects and opens ad
   expect(errors).toEqual([]);
 });
 
+test("a mixed brief separates employer from job location and never sends the original search", async ({ page }) => {
+  const requests = [];
+  const now = Math.floor(Date.now() / 1000);
+  const job = (key, title, country) => ({ name: "Example " + key, key, title, topics: [], locations: [country],
+    url: "https://himalayas.app/companies/" + key + "/jobs/sales", updated: now - 300, expires: now + 3600 });
+  await page.route("**/api/market/hiring?*", route => {
+    requests.push(new URL(route.request().url()).search);
+    return route.fulfill({ json: { stale: false, more: false, checked: now, items: [
+      job("one", "Sales leader", "France"), job("two", "Sales associate", "United States"),
+      job("three", "Sales representative", "United States"),
+    ] } });
+  });
+  await page.goto("/app/companies");
+  await page.locator(".mk-company").first().waitFor();
+  const query = "B2B SaaS in the US hiring their first sales leader";
+  await page.getByLabel("Describe the companies").fill(query);
+  await button(page, "Search").click();
+  const company = page.getByRole("region", { name: "Company criteria" });
+  const hiring = page.getByRole("region", { name: "Hiring criteria" });
+  await expect(page.locator(".mk-brief")).toContainText("cannot confirm a first hire");
+  await expect(company).toContainText("B2B SaaS");
+  await expect(company).toContainText("United States");
+  await expect(hiring).toContainText("Any role location");
+  await expect(hiring).toContainText("Role in United States");
+  await expect(hiring.getByRole("button")).toHaveText(["View 1 company", "View 2 companies"]);
+  await expect(page.locator(".mk-results, .mk-saved")).toHaveCount(0);
+  expect(await page.locator(".market").evaluate(root => {
+    const it = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = it.nextNode())) if (n.data === "0" && n.parentElement.tagName === "SECTION") return true;
+    return false;
+  })).toBe(false);
+  await widths(page);
+  await hiring.getByRole("button").first().click();
+  await expect(page.locator(".mk-list h2")).toHaveText("1 company");
+  await expect(page.locator(".mk-company")).toContainText("France");
+  await button(page, "Back to both checks").click();
+  await hiring.getByRole("button").last().click();
+  await expect(page.locator(".mk-list h2")).toHaveText("2 companies");
+  await expect(page.getByLabel("Keywords", { exact: true })).toHaveValue("sales");
+  await expect(page.getByLabel("Role location")).toHaveValue("United States");
+  await page.locator(".mk-company").first().getByRole("button").click();
+  await button(page, "Back to both checks").click();
+  const count = (await company.getByRole("button").innerText()).replace(/\D/g, "");
+  await company.getByRole("button").click();
+  await expect(page.locator(".mk-list h2")).toHaveText(new RegExp("^" + count + " compan"));
+  await expect(page.getByRole("combobox", { name: "Country", exact: true })).toHaveValue("United States");
+  await expect(page.getByLabel("Keywords", { exact: true })).toHaveValue("b2b saas");
+  await expect(page.getByRole("button", { name: /Review shortlist/ })).toBeVisible();
+  expect(requests.length).toBeGreaterThan(0);
+  expect(requests.every(q => q === "?role=Sales&page=1")).toBe(true);
+  expect(await page.evaluate(() => localStorage.getItem("attainly.company-searches.v1"))).toBeNull();
+});
+
+test("a hiring outage leaves the directory and numeric file check available", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/app/companies");
+  const query = page.getByLabel("Describe the companies");
+  await button(page, "SaaS in the US hiring sales").click();
+  await expect(page.getByRole("alert")).toContainText("Hiring data is temporarily unavailable");
+  const company = page.getByRole("region", { name: "Company criteria" });
+  await company.getByRole("button").click();
+  await expect(page.locator(".mk-company").first()).toContainText("United States");
+  await query.fill("Software in India with 10–50 employees hiring sales");
+  await button(page, "Search").click();
+  await button(page, "Use my CSV").click();
+  await page.getByLabel("Company CSV").setInputFiles(csv(
+    "company,country,employees,industry\nSmall,IN,10,Software\nLarge,IN,51,Software\nOther,US,20,Software\n"));
+  await expect(page.locator(".mk-list h2")).toHaveText("1 company");
+  await expect(page.locator(".mk-company h3")).toHaveText("Small");
+  await expect(page.getByLabel("Min. employees")).toHaveValue("10");
+  await expect(page.getByLabel("Max. employees")).toHaveValue("50");
+  await button(page, "Back to both checks").click();
+  await expect(company.getByRole("button")).toHaveText("View 1 company");
+  await button(page, "Clear brief").click();
+  await expect(page.locator(".mk-brief")).toHaveCount(0);
+  await button(page, "Tech").click();
+  await query.fill("Fintech except hiring agencies");
+  await button(page, "Search").click();
+  await expect(button(page, "Tech")).toHaveAttribute("aria-pressed", "true");
+});
+
 test("1,000 local CSV rows to one reviewed paused campaign, segment outcomes and contact linkage", async ({ page }) => {
   const writes = [], errors = [], paths = [];
   page.on("pageerror", (e) => errors.push(e.message));

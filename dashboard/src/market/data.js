@@ -172,9 +172,13 @@ function parts(raw) {
   return { text, sites };
 }
 
+export function splitExclusions(brief) {
+  return clean(brief).split(/(?:^|[\s,;])(?:excluding|except|exclude|without)(?=[\s,;:]|$)/i);
+}
+
 export function interpret(brief, available) {
   const out = { ...initialFilter };
-  const [include, ...omit] = clean(brief).split(/(?:^|[\s,;])(?:excluding|except|exclude|without)(?=[\s,;:]|$)/i);
+  const [include, ...omit] = splitExclusions(brief);
   let { text, sites } = parts(include);
   const negative = parts(omit.join(" "));
   out.exclude = [negative.text.trim(), ...negative.sites].filter(Boolean).join(" ");

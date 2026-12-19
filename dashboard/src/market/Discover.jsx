@@ -1,11 +1,13 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import SavedSearches, { useSearchHistory } from "./SavedSearches.jsx";
 import { roles } from "./watch.js";
-import { columns, compareSegments, day, fmtDate, idOf, initialFilter, interpret, jobs, matchesFor, projects, readSheet, search, technology, words } from "./data.js";
+import Brief, { directoryData } from "./Brief.jsx";
+import { hiringBrief, roleFor, wantsJobs } from "./brief.js";
+import { columns, compareSegments, day, fmtDate, idOf, initialFilter, interpret, jobs, matchesFor, readSheet, search } from "./data.js";
 
 const sources = { technology: "Tech", cordis: "EU projects", hiring: "Hiring", csv: "My CSV" };
 const examples = {
-  technology: ["SaaS in the US", "Fintech in India", "AI companies in Germany"],
+  technology: ["SaaS in the US", "Fintech in India", "AI companies in Germany", "SaaS in the US hiring sales"],
   cordis: ["AI companies in Germany", "Upcoming projects", "Renewable energy SMEs in Spain"],
   hiring: ["Sales", "Marketing", "Software engineer"],
 };
@@ -250,6 +252,8 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
   const [filters, setFilters] = useState(initialFilter);
   const [open, setOpen] = useState(false);
   const [brief, setBrief] = useState("");
+  const [pair, setPair] = useState(null);
+  const planning = pair && !pair.opened;
   const [indexes, setIndexes] = useState({});
   const index = indexes[source];
   const [role, setRole] = useState(roles[0]);
@@ -279,8 +283,8 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
       const data = await res.json();
       if (request.signal.aborted) return;
       if (source !== "hiring") {
-        const rows = source === "technology" ? technology(data) : projects(data);
-        setIndexes((prev) => ({ ...prev, [source]: { ...data, rows } }));
+        const directory = directoryData(source, data);
+        setIndexes((prev) => ({ ...prev, [source]: directory }));
       }
       else {
         if (!Array.isArray(data.items)) throw new Error("invalid");
@@ -288,7 +292,7 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
           const before = page > 1 && prev?.role === role ? prev.items : [];
           return { ...data, role, page, items: [...before, ...data.items],
             checked: before.length ? Math.min(prev.checked, data.checked) : data.checked,
-            stale: data.stale || (before.length && prev.stale) };
+            stale: data.stale || (before.length > 0 && prev.stale) };
         });
       }
     }).catch(() => {
@@ -314,6 +318,7 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
   const visible = history.visible;
   function recheck(entry) {
     onRefresh();
+    setPair(null);
     setIndexes((previous) => ({ ...previous, [entry.source]: undefined }));
     setSource(entry.source); setFilters(entry.filters); setBrief(""); setLimit(12);
     setRemote(null); setPage(1); setRole(entry.role); setOpen(false);
@@ -323,10 +328,13 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
   const hasFilters = Object.keys(initialFilter).some((k) => filters[k] !== initialFilter[k] && k !== "order");
   const options = filters.place && !locations.includes(filters.place) ? [filters.place, ...locations] : locations;
   function reset() {
-    setBrief(""); setFilters(initialFilter); setOpen(false); setLimit(12); setNotice("");
+    setPair(null); setBrief(""); setFilters(initialFilter); setOpen(false); setLimit(12); setNotice("");
   }
   function changeSource(next) {
-    if (source === next) return;
+    if (source === next) {
+      if (planning) reset();
+      return;
+    }
     reset(); setSource(next); setError(""); setBusy(next !== "csv" && !indexes[next]);
     setPage(1); setRemote(null); setRole(roles[0]);
   }
@@ -340,9 +348,23 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     if (role === value) return;
     setRole(value); setPage(1); setRemote(null); setError(""); setBusy(true);
   }
+  function compare(plan) {
+    reset(); onRefresh();
+    setPair({ ...plan, opened: false }); setBrief(plan.raw);
+    setSource("hiring"); setRole(plan.role); setPage(1);
+    setRemote(null); setError(""); setBusy(true); setRetry(n => n + 1);
+  }
+  function checkPart(next, nextFilters) {
+    if (next !== source) changeSource(next);
+    setPair({ ...pair, opened: true });
+    setFilters(nextFilters); setBrief(""); setOpen(true); setLimit(12); setNotice("");
+  }
   function apply(text) {
-    const wantsHiring = /(?:^|[\s,;])hiring(?=[\s,;:]|$)/i.test(text);
-    const useHiring = !file && (hiring || wantsHiring);
+    const mixed = hiringBrief(text, source, locations);
+    if (mixed?.problem) return setNotice(mixed.problem);
+    if (mixed) return compare(mixed);
+    setPair(null);
+    const useHiring = !file && (hiring || wantsJobs(text));
     const f = interpret(useHiring ? text.replace(/(?:^|[\s,;])(hiring|remote|roles?)(?=[\s,;:]|$)/gi, " ") : text,
       useHiring && !hiring ? [] : locations);
     if ((!file && (f.min || f.max)) || ((file || tech || useHiring) && (f.small || f.window === "soon")) ||
@@ -352,7 +374,7 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     }
     if (!hiring && useHiring) changeSource("hiring");
     if (useHiring) {
-      const requested = roles.slice(1).find((r) => (" " + f.terms + " ").includes(" " + words(r) + " "));
+      const requested = roleFor(f.terms);
       if (requested) chooseRole(requested);
     }
     setFilters(f); setBrief(text); setOpen(!window.matchMedia("(max-width: 760px)").matches); setLimit(12); setNotice("");
@@ -364,21 +386,26 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
         {Object.entries(sources).map(([key, label]) =>
           <button key={key} aria-pressed={key === source} onClick={() => changeSource(key)}>{label}</button>)}
       </div>
-      {file && <FilePanel sheet={sheet} count={count} load={(data) => { setSheet(data); reset(); }}
+      {file && <FilePanel sheet={sheet} count={count} load={(data) => {
+        setSheet(data);
+        if (pair?.source === "csv" && pair.opened) checkPart("csv", pair.company);
+        else reset();
+      }}
         clear={() => { setSheet(null); reset(); }} />}
       {(!file || sheet) && <>
         <form className="mk-search" onSubmit={(event) => { event.preventDefault(); apply(brief); }}>
-          {hiring && <select aria-label="Himalayas role" value={role} onChange={(e) => { reset(); chooseRole(e.target.value); }}>
+          {hiring && !planning && <select aria-label="Himalayas role" value={role} onChange={(e) => { reset(); chooseRole(e.target.value); }}>
             {roles.map((r) => <option key={r}>{r}</option>)}</select>}
           <input value={brief} onChange={(e) => setBrief(e.target.value)} maxLength={160}
             type="search" aria-label="Describe the companies" autoComplete="off"
             placeholder={file ? "Software firms in India with 10–50 employees" : hiring ? "e.g. Sales in the US" :
               tech ? "e.g. SaaS companies in the US" : "e.g. AI companies in Germany"} />
           <button className="btn primary">Search</button>
-          <button className="btn" type="button" aria-expanded={open} aria-controls="mk-refine"
-            onClick={() => setOpen(!open)}>Filters{hasFilters && " •"}</button>
+          {!planning && <button className="btn" type="button" aria-expanded={open} aria-controls="mk-refine"
+            onClick={() => setOpen(!open)}>Filters{hasFilters && " •"}</button>}
         </form>
-        {!file && !open && !hasFilters && <div className="mk-suggest"><span>Try</span>
+        {pair?.opened && <button className="mk-text" onClick={() => compare(pair)}>Back to both checks</button>}
+        {!planning && !file && !open && !hasFilters && <div className="mk-suggest"><span>Try</span>
           {examples[source].map((q) => <button key={q} onClick={() => apply(q)}>{q}</button>)}
         </div>}
         {!open && hasFilters && <button className="mk-text mk-summary-filter" onClick={() => setOpen(true)}>
@@ -399,12 +426,14 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     </div>
     <div className="mk-helpers">
       {sourceInfo(source, index, remote, sheet)}
-      <SavedSearches history={history} run={recheck} incomplete={hiring && page > 1} />
+      {!planning && <SavedSearches history={history} run={recheck} incomplete={hiring && page > 1} />}
     </div>
     {error && <div className="error mk-line" role="alert">{error}<button className="btn small" onClick={() => setRetry(retry + 1)}>Retry</button></div>}
     {hiring && remote?.stale && <p className="notice" role="status">Showing an earlier check because the latest update failed. Recheck each listing.</p>}
     {busy && <p className="mk-loading" role="status">{hiring ? "Checking remote roles…" : "Opening company records…"}</p>}
-    {(rows.length > 0 || (!error && !busy && !file)) && <div className="mk-results" aria-busy={filters !== filtersUsed}>
+    {planning && <Brief plan={pair} index={indexes[pair.source]} setIndexes={setIndexes} jobs={rows}
+      remote={remote} sheet={sheet} now={now} open={checkPart} clear={reset} file={() => checkPart("csv", pair.company)} />}
+    {!planning && (rows.length > 0 || (!error && !busy && !file)) && <div className="mk-results" aria-busy={filters !== filtersUsed}>
       <Segments {...{ segments, filters, refine, total, known, sheet }} />
       <section className="mk-list">
         <div className="mk-line">
