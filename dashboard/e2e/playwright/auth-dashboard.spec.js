@@ -7,9 +7,16 @@ test("login clears an expired session without offering a fabricated demo account
     localStorage.setItem("autoreach_refresh_token", "stale-refresh");
   });
 
-  const navigations = [];
+  // Firefox can report two frame events for the same document and URL.
+  // Count real reloads separately and reject any detour to a different URL.
+  const loginUrl = new URL("/app/login", page.url()).href;
+  const documents = [];
+  const visited = new Set();
+  page.on("request", (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) documents.push(request.url());
+  });
   page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) navigations.push(frame.url());
+    if (frame === page.mainFrame()) visited.add(frame.url());
   });
   await page.goto("/app/login");
 
@@ -19,7 +26,8 @@ test("login clears an expired session without offering a fabricated demo account
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
   await expect(page.getByPlaceholder("you@company.com")).toBeVisible();
   await expect.poll(() => page.evaluate(() => localStorage.getItem("autoreach_access_token"))).toBeNull();
-  expect(navigations).toHaveLength(1);
+  expect(documents).toEqual([loginUrl]);
+  expect([...visited]).toEqual([loginUrl]);
 });
 
 test("anonymous visitors see a usable landing page and can start with a website", async ({ page }) => {
