@@ -117,7 +117,7 @@ def test_readyz_deep_mode_checks_runtime_dependencies(monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOREACH_WORKER_QUEUES", "engine,maintenance,standard-agents")
     monkeypatch.setattr(redis.Redis, "from_url", lambda *_args, **_kwargs: FakeRedis())
     celery_module = importlib.import_module("engine.worker.celery_app")
-    monkeypatch.setattr(celery_module.celery_app.control, "inspect", lambda timeout=1.0: FakeInspect())
+    monkeypatch.setattr(celery_module.celery_app.control, "inspect", lambda timeout=1.0, limit=None: FakeInspect())
 
     app = create_app(db_url=f"sqlite:///{tmp_path / 'readyz_deep.db'}")
     response = TestClient(app).get("/readyz?deep=true")

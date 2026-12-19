@@ -85,7 +85,7 @@ def test_readiness_endpoint_deep_mode_runs_dependency_probes(tmp_path, monkeypat
     monkeypatch.setenv("AUTOREACH_WORKER_QUEUES", "engine,maintenance,standard-agents")
     monkeypatch.setattr(redis.Redis, "from_url", lambda *_args, **_kwargs: FakeRedis())
     celery_module = importlib.import_module("engine.worker.celery_app")
-    monkeypatch.setattr(celery_module.celery_app.control, "inspect", lambda timeout=1.0: FakeInspect())
+    monkeypatch.setattr(celery_module.celery_app.control, "inspect", lambda timeout=1.0, limit=None: FakeInspect())
     client, headers = _auth_client(tmp_path)
 
     response = client.get("/api/operations/readiness?deep=true", headers=headers)

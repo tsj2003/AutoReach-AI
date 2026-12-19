@@ -149,15 +149,17 @@ class _FakeCeleryControl:
         self._active_queues = active_queues
         self._empty_replies = empty_replies
         self.inspect_calls = 0
+        self.limits = []
 
-    def inspect(self, timeout=1.0):
+    def inspect(self, timeout=1.0, limit=None):
+        self.limits.append(limit)
         return self
 
     def active_queues(self):
         self.inspect_calls += 1
         if self.inspect_calls <= self._empty_replies:
             return {}
-        return self._active_queues
+        return dict(list(self._active_queues.items())[:self.limits[-1]])
 
 
 class _FakeCeleryApp:
@@ -166,20 +168,48 @@ class _FakeCeleryApp:
 
 
 def test_celery_worker_queue_check_passes_for_required_queues():
-    check = celery_worker_queue_check(
-        {"AUTOREACH_WORKER_QUEUES": "engine,maintenance,standard-agents"},
-        celery_app=_FakeCeleryApp({
-            "worker-1": [
-                {"name": "engine"},
-                {"name": "maintenance"},
-                {"name": "standard-agents"},
-            ],
-        }),
-    )
+    app = _FakeCeleryApp({
+        "worker-1": [
+            {"name": "engine"},
+            {"name": "maintenance"},
+            {"name": "standard-agents"},
+        ],
+    })
+    check = celery_worker_queue_check({}, celery_app=app)
 
     assert check.key == "celery_worker_queues"
     assert check.status == "PASS"
     assert "standard-agents" in check.detail
+    assert app.control.limits == [1]
+
+
+def test_split_worker_queues_require_a_complete_fleet_response():
+    app = _FakeCeleryApp({
+        "worker-1": [{"name": "engine"}],
+        "worker-2": [{"name": "maintenance"}, {"name": "standard-agents"}],
+    })
+    assert celery_worker_queue_check({}, celery_app=app).status == "PASS"
+    assert app.control.limits == [1, None]
+
+
+def test_queue_check_never_merges_stale_partial_responses(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda *_args: None)
+    app = _FakeCeleryApp({})
+    replies = iter([{"early": [{"name": "engine"}]},
+                    {"later": [{"name": "maintenance"}, {"name": "standard-agents"}]}])
+    monkeypatch.setattr(app.control, "active_queues", lambda: next(replies))
+    check = celery_worker_queue_check({}, celery_app=app)
+    assert check.status == "FAIL" and "engine" in check.detail
+    assert app.control.limits == [1, None]
+
+
+def test_queue_check_needs_a_real_reply_to_pass(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda *_args: None)
+    app = _FakeCeleryApp({})
+    check = celery_worker_queue_check({}, celery_app=app)
+    assert check.status == "FAIL" and check.required
+    assert "No Celery workers" in check.detail
+    assert app.control.limits == [1, 1, None]
 
 
 def test_celery_worker_queue_check_fails_when_queue_missing():

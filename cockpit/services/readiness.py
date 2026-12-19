@@ -407,13 +407,21 @@ def celery_worker_queue_check(
             from engine.worker.celery_app import celery_app as resolved_app
         else:
             resolved_app = celery_app
-        # Azure Redis control replies are flaky under load; retry before fail-closed.
+        # An unlimited broadcast waits out the entire timeout after the last
+        # reply. One worker consuming every required queue is sufficient. If
+        # work is split across workers, inspect the full fleet in one round.
+        # Never union replies from different points in time.
+        full_fleet = False
         for attempt in range(3):
+            limit = None if full_fleet or attempt == 2 else 1
             try:
-                inspector = resolved_app.control.inspect(timeout=5.0)
+                inspector = resolved_app.control.inspect(timeout=5.0, limit=limit)
                 active = inspector.active_queues() or {}
                 if active:
-                    break
+                    if limit is None or required_queues <= _observed_worker_queues(active):
+                        break
+                    full_fleet = True
+                    continue
             except Exception as exc:  # noqa: BLE001 — probe must stay fail-closed
                 last_error = exc
                 active = {}
