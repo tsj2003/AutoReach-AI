@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 
 from engine.intent.models import IntentSignal
@@ -172,23 +174,21 @@ class SignalRepository:
             "updated_at": now,
         }
         with self._engine.begin() as conn:
-            existing = conn.execute(
-                select(signal_connector_state_table.c.source_id).where(
-                    signal_connector_state_table.c.source_id == source_id,
-                    signal_connector_state_table.c.tenant_id == tenant_id,
-                )
-            ).first()
-            if existing:
-                conn.execute(
-                    signal_connector_state_table.update()
-                    .where(
-                        signal_connector_state_table.c.source_id == source_id,
-                        signal_connector_state_table.c.tenant_id == tenant_id,
-                    )
-                    .values(**{k: v for k, v in values.items() if k != "source_id"})
-                )
+            # Manual and scheduled polls can finish concurrently. Never replace
+            # newer successful progress with an earlier failed poll's cursor.
+            table = signal_connector_state_table
+            insert = sqlite_insert if conn.dialect.name == "sqlite" else pg_insert
+            changes = {"error_state": cursor.error_state, "updated_at": now}
+            if cursor.error_state:
+                changes["retry_count"] = table.c.retry_count + 1
             else:
-                conn.execute(signal_connector_state_table.insert().values(**values))
+                changes.update(last_cursor=cursor.last_cursor, last_success_at=cursor.last_success_at,
+                               last_event_at=cursor.last_event_at, retry_count=cursor.retry_count)
+            statement = insert(table).values(**values).on_conflict_do_update(
+                index_elements=[table.c.source_id], set_=changes, where=table.c.tenant_id == tenant_id,
+            )
+            if conn.scalar(statement.returning(table.c.source_id)) is None:
+                raise PermissionError("signal source belongs to another tenant")
 
     def get_connector_state(self, source_id: str, *, tenant_id: str) -> ConnectorCursor:
         with self._engine.begin() as conn:

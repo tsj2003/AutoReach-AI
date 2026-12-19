@@ -376,7 +376,7 @@ blockquote.message-copy { border-left: 3px solid #ff9157; padding: 8px 16px; bac
   *, *::before, *::after {
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: .01ms !important;
+    transition: none !important;
     scroll-behavior: auto !important;
   }
 }

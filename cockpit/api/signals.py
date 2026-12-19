@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+from dataclasses import replace
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,6 +15,7 @@ from engine.auth import CurrentUser
 from engine.security.safe_fetch import is_safe_fetch_url
 from engine.signals.connectors.manual import ManualSignalConnector
 from engine.signals.connectors.rss import RSSSignalConnector
+from engine.signals.events import ConnectorStatus
 from engine.signals.webhook_auth import generate_webhook_secret
 from engine.signals.catalog import get_gojiberry_signal_catalog, get_reject_reasons
 from engine.signals.feature_flags import is_signals_enabled
@@ -52,6 +54,15 @@ class UpdateSourceRequest(BaseModel):
 
 def _repo_from_store(store) -> SignalRepository:
     return SignalRepository(store._holder.engine)
+
+
+def _source_health(source, state):
+    health = build_connector(source).health()
+    if not source["enabled"]:
+        return replace(health, status=ConnectorStatus.DISABLED, message="Source disabled")
+    if state.error_state and health.status == ConnectorStatus.HEALTHY:
+        return replace(health, status=ConnectorStatus.ERROR, message="The last sync failed")
+    return health
 
 
 def _require_signals_enabled() -> None:
@@ -97,9 +108,8 @@ def list_sources(
     repo = _repo_from_store(store)
     sources = []
     for src in repo.list_sources(tenant_id=current_user.tenant_id):
-        connector = build_connector(src)
-        health = connector.health()
         state = repo.get_connector_state(src["id"], tenant_id=current_user.tenant_id)
+        health = _source_health(src, state)
         safe_config = dict(src.get("config") or {})
         if "webhook_secret" in safe_config:
             safe_config = {**safe_config, "webhook_secret": "***"}
@@ -211,9 +221,8 @@ def source_health(
     source = repo.get_source(source_id, tenant_id=current_user.tenant_id)
     if not source:
         raise HTTPException(404, "Source not found")
-    connector = build_connector(source)
-    health = connector.health()
     state = repo.get_connector_state(source_id, tenant_id=current_user.tenant_id)
+    health = _source_health(source, state)
     return {
         "source_id": source_id,
         "status": health.status.value,
@@ -243,20 +252,8 @@ def sync_source(
 
     service = SignalConnectorService(repository=repo, store=store, events=events)
     result = service.sync_source(tenant_id=current_user.tenant_id, source_id=source_id)
-    if result.error and result.ingestion.events_inserted == 0:
-        return {
-            "ok": False,
-            "error": result.error,
-            "ingestion": {
-                "events_fetched": result.ingestion.events_fetched,
-                "events_inserted": result.ingestion.events_inserted,
-                "events_deduplicated": result.ingestion.events_deduplicated,
-                "events_rejected": result.ingestion.events_rejected,
-                "trace_id": result.ingestion.openinference_trace_id,
-            },
-        }
     return {
-        "ok": True,
+        "ok": not result.error,
         "ingestion": {
             "events_fetched": result.ingestion.events_fetched,
             "events_inserted": result.ingestion.events_inserted,

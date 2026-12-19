@@ -59,6 +59,7 @@ celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
     task_acks_late=True,
+    broker_connection_retry_on_startup=True,
     worker_prefetch_multiplier=1,
     result_expires=86_400,
     task_routes={
@@ -384,18 +385,26 @@ def ingest_active_signal_connectors():
     repo = SignalRepository(store._holder.engine)
     service = SignalConnectorService(repository=repo, store=store, events=events)
 
-    summary = []
+    # Celery stores and logs its result. Keep tenant details in the scoped run
+    # history and report source failure separately from task completion.
+    summary = {
+        "tenants_processed": 0, "tenants_failed": 0,
+        "sources_synced": 0, "sources_failed": 0,
+        "events_inserted": 0, "prospects_created": 0,
+    }
     for tenant_id in repo.list_tenant_ids_with_enabled_sources():
+        summary["tenants_processed"] += 1
         try:
             results = service.sync_all_enabled(tenant_id=tenant_id)
-            summary.append({
-                "tenant_id": tenant_id,
-                "sources_synced": len(results),
-                "events_inserted": sum(r.ingestion.events_inserted for r in results),
-                "prospects_created": sum(r.prospects_created for r in results),
-                "errors": [r.error for r in results if r.error],
-            })
-        except Exception as exc:
-            logger.exception("signal connector ingest failed tenant=%s", tenant_id)
-            summary.append({"tenant_id": tenant_id, "error": str(exc)})
-    return {"tenants_processed": len(summary), "results": summary}
+        except Exception:
+            summary["tenants_failed"] += 1
+            continue
+        for result in results:
+            summary["sources_failed" if result.error else "sources_synced"] += 1
+            summary["events_inserted"] += result.ingestion.events_inserted
+            summary["prospects_created"] += result.prospects_created
+    ok = not (summary["sources_failed"] or summary["tenants_failed"])
+    if not ok:
+        logger.warning("Signal sweep incomplete: sources_failed=%d tenants_failed=%d",
+                       summary["sources_failed"], summary["tenants_failed"])
+    return {"ok": ok, **summary}

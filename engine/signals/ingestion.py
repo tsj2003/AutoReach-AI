@@ -20,6 +20,7 @@ class IngestionResult:
     events_rejected: int = 0
     canonical_signals: list[CanonicalSignal] = field(default_factory=list)
     openinference_trace_id: str = ""
+    error_state: str | None = None
 
 
 class SignalIngestionService:
@@ -50,6 +51,7 @@ class SignalIngestionService:
             result = IngestionResult(
                 events_fetched=len(events),
                 openinference_trace_id=trace_id,
+                error_state=new_cursor.error_state,
             )
 
             for event in events:
@@ -68,6 +70,7 @@ class SignalIngestionService:
 
             self._repo.save_connector_state(source_id, tenant_id, new_cursor)
             span.set_attribute("signal.events_inserted", result.events_inserted)
+            span.set_status(trace.StatusCode.ERROR if result.error_state else trace.StatusCode.OK)
             return result
 
     def ingest_events(

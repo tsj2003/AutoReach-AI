@@ -198,13 +198,27 @@ class ProductionReadiness:
         )
 
     def _phoenix_check(self) -> ReadinessCheck:
+        from engine.telemetry.provider import telemetry_mode
+
+        mode = telemetry_mode(self._env)
+        settings = ["AUTOREACH_TELEMETRY_MODE", "AUTOREACH_DISABLE_TELEMETRY"]
+        if mode != "otlp":
+            return self._optional(
+                key="phoenix_endpoint",
+                label="Operational diagnostics",
+                env_vars=settings,
+                ok=mode == "summary",
+                ok_detail="Local operation summaries are configured. No external trace export.",
+                warn_detail=("Telemetry is disabled." if mode == "disabled" else
+                             "Unknown telemetry mode. Export is disabled until corrected."),
+            )
         return self._optional(
             key="phoenix_endpoint",
-            label="Phoenix reasoning ledger",
-            env_vars=["AUTOREACH_PHOENIX_ENDPOINT"],
+            label="Operational diagnostics",
+            env_vars=[*settings, "AUTOREACH_PHOENIX_ENDPOINT"],
             ok=bool(self._get("AUTOREACH_PHOENIX_ENDPOINT")),
-            ok_detail="Phoenix OTLP endpoint is configured.",
-            warn_detail="Set AUTOREACH_PHOENIX_ENDPOINT to capture OpenInference traces.",
+            ok_detail="Phoenix OTLP endpoint is configured. Connectivity is untested.",
+            warn_detail="Configure a Phoenix endpoint or choose local summaries.",
         )
 
     def _intent_store_check(self) -> ReadinessCheck:

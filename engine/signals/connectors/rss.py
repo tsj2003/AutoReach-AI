@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import re
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -16,8 +16,6 @@ from engine.signals.connectors.base import ConnectorCapabilities, ConnectorCurso
 from engine.signals.events import ConnectorHealth, ConnectorStatus, SignalEvidence, SignalEvent, SignalFreshness
 from engine.signals.extraction import extract_signal_candidate
 from engine.signals.registry import get_signal_registry
-
-logger = logging.getLogger(__name__)
 
 _ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 _RSS_MAX_ENTRIES = 100
@@ -126,42 +124,27 @@ class RSSSignalConnector(SignalConnector):
         cursor: ConnectorCursor,
         limit: int = 100,
     ) -> tuple[list[SignalEvent], ConnectorCursor]:
+        def failed(message: str) -> tuple[list[SignalEvent], ConnectorCursor]:
+            # Preserve the last good cursor, successful poll and event during an outage.
+            # Only fixed categories and numeric HTTP status are safe to persist.
+            self._last_error = message
+            return [], replace(cursor, error_state=message, retry_count=cursor.retry_count + 1)
+
         if not self._feed_url or not is_safe_fetch_url(self._feed_url):
-            self._last_error = "NOT CONFIGURED or URL blocked"
-            return [], ConnectorCursor(
-                last_cursor=cursor.last_cursor,
-                error_state=self._last_error,
-                retry_count=cursor.retry_count + 1,
-            )
+            return failed("Feed address unavailable or blocked")
 
         try:
             result = safe_fetch(self._feed_url)
-        except SafeFetchError as exc:
-            self._last_error = str(exc)
-            logger.warning("RSS fetch failed source=%s: %s", self._source_id, exc)
-            return [], ConnectorCursor(
-                last_cursor=cursor.last_cursor,
-                error_state=self._last_error,
-                retry_count=cursor.retry_count + 1,
-            )
+        except SafeFetchError:
+            return failed("Could not retrieve feed")
 
         if result.status_code >= 400:
-            self._last_error = f"HTTP {result.status_code} from feed"
-            return [], ConnectorCursor(
-                last_cursor=cursor.last_cursor,
-                error_state=self._last_error,
-                retry_count=cursor.retry_count + 1,
-            )
+            return failed(f"HTTP {result.status_code} from feed")
 
         try:
             entries = self._parse_feed(result.content)
-        except ET.ParseError as exc:
-            self._last_error = f"Malformed feed XML: {exc}"
-            return [], ConnectorCursor(
-                last_cursor=cursor.last_cursor,
-                error_state=self._last_error,
-                retry_count=cursor.retry_count + 1,
-            )
+        except (ET.ParseError, LookupError, ValueError):
+            return failed("Malformed feed XML")
 
         seen_ids = set()
         if cursor.last_cursor:

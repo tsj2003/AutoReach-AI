@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from engine.intent.ingestor import IntentProspectIngestor
 from engine.signals.bridge import StoreIntentRepository
@@ -138,7 +139,7 @@ class SignalConnectorService:
         finished = datetime.now(timezone.utc)
         self._repo.record_ingestion_run(
             SignalIngestionRun(
-                id=f"run_{source_id}_{int(started.timestamp())}",
+                id=f"run_{uuid4().hex}",
                 tenant_id=tenant_id,
                 source_id=source_id,
                 connector_kind=source.get("connector_kind", ""),
@@ -150,7 +151,7 @@ class SignalConnectorService:
                 signals_rejected=ingestion.events_rejected,
                 prospects_created=prospects_created,
                 duration_ms=int((finished - started).total_seconds() * 1000),
-                error_state=None,
+                error_state=ingestion.error_state,
                 trace_id=ingestion.openinference_trace_id,
             )
         )
@@ -162,6 +163,7 @@ class SignalConnectorService:
             prospects_created=prospects_created,
             prospects_skipped=prospects_skipped,
             campaign_ids=campaign_ids,
+            error=ingestion.error_state,
         )
 
     def sync_all_enabled(self, *, tenant_id: str) -> list[ConnectorSyncResult]:
@@ -169,12 +171,12 @@ class SignalConnectorService:
         for source in self._repo.list_sources(tenant_id=tenant_id, enabled_only=True):
             try:
                 results.append(self.sync_source(tenant_id=tenant_id, source_id=source["id"]))
-            except Exception as exc:
-                logger.exception("Connector sync failed tenant=%s source=%s", tenant_id, source["id"])
+            except Exception:
+                logger.error("Connector sync failed")
                 results.append(ConnectorSyncResult(
                     source_id=source["id"],
                     tenant_id=tenant_id,
                     ingestion=IngestionResult(openinference_trace_id=""),
-                    error=str(exc),
+                    error="Connector sync failed",
                 ))
         return results

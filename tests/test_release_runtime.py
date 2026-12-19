@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import importlib
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -91,6 +92,96 @@ def test_worker_can_retry_a_failed_initialization(worker, monkeypatch):
     assert store is worker._worker_storage("postgresql:///fixture")
     assert len(attempts) == 2
     assert worker._worker_storage("sqlite:///:memory:") is not worker._worker_storage("sqlite:///:memory:")
+
+
+def test_scheduled_connector_results_are_aggregate_and_partial_failures_are_visible(
+    worker, monkeypatch, caplog, tmp_path,
+):
+    from engine.security.safe_fetch import SafeFetchError
+    from engine.signals.repository import SignalRepository
+
+    private = "private-feed-fixture"
+    url = f"sqlite:///{tmp_path / 'sources.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("AUTOREACH_DISABLE_TELEMETRY", "1")
+    monkeypatch.setenv("AUTOREACH_SIGNALS_ENABLED", "1")
+    store, _, _ = engine.open_storage(url)
+    repo = SignalRepository(store._holder.engine)
+    repo.save_source(source_id="working", tenant_id="other", connector_kind="manual", name="Manual")
+    repo.save_source(source_id="unavailable", tenant_id=private, connector_kind="rss",
+                     name="Feed", config={"feed_url": "https://example.test/feed"})
+    repo.save_source(source_id="disabled", tenant_id=private, connector_kind="manual",
+                     name="Disabled", enabled=False)
+
+    def unavailable(url):
+        raise SafeFetchError(private)
+
+    monkeypatch.setattr("engine.signals.connectors.rss.is_safe_fetch_url", lambda url: True)
+    monkeypatch.setattr("engine.signals.connectors.rss.safe_fetch", unavailable)
+    try:
+        assert worker.ingest_active_signal_connectors.run() == {
+            "ok": False, "tenants_processed": 2, "tenants_failed": 0,
+            "sources_failed": 1, "sources_synced": 1, "events_inserted": 0, "prospects_created": 0,
+        }
+        state = repo.get_connector_state("unavailable", tenant_id=private)
+        assert state.retry_count == 1 and state.error_state == "Could not retrieve feed"
+        run, = repo.list_ingestion_runs(tenant_id=private)
+        assert run["error_state"] == state.error_state
+        assert "sources_failed=1" in caplog.text and private not in caplog.text
+    finally:
+        store._holder.engine.dispose()
+
+
+def test_first_scheduled_and_manual_cursor_writes_can_overlap(tmp_path):
+    from engine.signals.connectors.base import ConnectorCursor
+    from engine.signals.repository import SignalRepository
+
+    store, _, _ = engine.open_storage(f"sqlite:///{tmp_path / 'race.db'}")
+    db = store._holder.engine
+    repo = SignalRepository(db)
+    repo.save_source(source_id="shared", tenant_id="team", connector_kind="manual", name="Shared")
+    both_ready = Barrier(2, timeout=5)
+
+    def before_insert(conn, cursor, statement, *args):
+        if statement.startswith("INSERT INTO signal_connector_state "):
+            both_ready.wait()
+
+    def save(value):
+        repo.save_connector_state("shared", "team", ConnectorCursor(last_cursor=value))
+
+    event.listen(db, "before_cursor_execute", before_insert)
+    try:
+        with ThreadPoolExecutor(2) as workers:
+            list(workers.map(save, ["scheduled", "manual"]))
+        state = repo.get_connector_state("shared", tenant_id="team")
+        assert state.last_cursor in {"scheduled", "manual"}
+    finally:
+        event.remove(db, "before_cursor_execute", before_insert)
+        db.dispose()
+
+
+def test_late_failures_preserve_successful_progress_and_count_retries(tmp_path):
+    from datetime import datetime, timezone
+    from engine.signals.connectors.base import ConnectorCursor
+    from engine.signals.repository import SignalRepository
+
+    store, _, _ = engine.open_storage(f"sqlite:///{tmp_path / 'retries.db'}")
+    repo = SignalRepository(store._holder.engine)
+    try:
+        repo.save_source(source_id="feed", tenant_id="team", connector_kind="manual", name="Shared")
+        now = datetime.now(timezone.utc)
+        good = ConnectorCursor(last_cursor="latest", last_success_at=now, last_event_at=now)
+        stale = ConnectorCursor(last_cursor="old", error_state="offline", retry_count=1)
+        repo.save_connector_state("feed", "team", good)
+        for _ in range(2):
+            repo.save_connector_state("feed", "team", stale)
+        state = repo.get_connector_state("feed", tenant_id="team")
+        assert state.last_cursor == "latest" and state.last_success_at == state.last_event_at == now
+        assert state.retry_count == 2 and state.error_state == "offline"
+        repo.save_connector_state("feed", "team", good)
+        assert repo.get_connector_state("feed", tenant_id="team") == good
+    finally:
+        store._holder.engine.dispose()
 
 
 def test_failed_startup_releases_its_engine(monkeypatch):

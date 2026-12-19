@@ -12,6 +12,21 @@ def _status_by_key(report):
     return {check.key: check.status for check in report.checks}
 
 
+def test_readiness_describes_actual_telemetry_configuration():
+    env = {"AUTOREACH_TELEMETRY_MODE": "summary", "AUTOREACH_PHOENIX_ENDPOINT": "private-endpoint"}
+
+    def check():
+        report = ProductionReadiness(env).evaluate()
+        return next(item for item in report.checks if item.key == "phoenix_endpoint")
+
+    summary = check()
+    assert summary.status == "PASS" and "summaries" in summary.detail
+    assert "private-endpoint" not in summary.detail
+    env["AUTOREACH_DISABLE_TELEMETRY"] = "1"
+    disabled = check()
+    assert disabled.status == "WARN" and "disabled" in disabled.detail
+
+
 def test_readiness_fails_closed_for_missing_required_env():
     report = ProductionReadiness(env={}).evaluate()
 

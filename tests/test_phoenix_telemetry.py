@@ -9,6 +9,7 @@ import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
+from opentelemetry.trace import Status, StatusCode
 
 from engine.runtime.context import ExecutionResult, TenantContext
 from engine.telemetry.provider import setup_phoenix_telemetry_from_env
@@ -69,6 +70,47 @@ def test_telemetry_provider_can_disable_telemetry():
     )
 
     assert provider is None
+
+
+def test_summary_is_local_and_exports_only_operation_timing_and_status(monkeypatch, caplog):
+    target = StringIO()
+    monkeypatch.setattr("engine.telemetry.provider.sys.__stdout__", target)
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+    private = "do-not-log-this-customer"
+    caplog.set_level("INFO")
+    env = {
+        "AUTOREACH_TELEMETRY_MODE": " Summary ",
+        "AUTOREACH_ENABLE_CONSOLE_TELEMETRY": "true",
+        "AUTOREACH_PHOENIX_ENDPOINT": f"http://127.0.0.1/{private}",
+        "AUTOREACH_SERVICE_NAME": private,
+    }
+    with patch("engine.telemetry.provider.OTLPSpanExporter") as remote, \
+            patch("engine.telemetry.provider.trace.set_tracer_provider") as register:
+        provider = setup_phoenix_telemetry_from_env(env)
+        assert isinstance(provider, TracerProvider)
+        try:
+            register.assert_called_once_with(provider)
+            tracer = provider.get_tracer(private)
+            with tracer.start_as_current_span("signals.ingest_connector") as span:
+                span.set_attribute("tenant.id", private)
+                span.record_exception(ValueError(private))
+                span.set_status(Status(StatusCode.ERROR, private))
+            with tracer.start_as_current_span(private):
+                pass
+            assert provider.force_flush(timeout_millis=1000)
+        finally:
+            provider.shutdown()
+        assert setup_phoenix_telemetry_from_env({**env, "AUTOREACH_DISABLE_TELEMETRY": "true"}) is None
+        remote.assert_not_called()
+    assert private not in target.getvalue() + caplog.text
+    failed, unknown = [json.loads(line) for line in target.getvalue().splitlines()]
+    assert failed["operation"] == "signals.ingest_connector"
+    assert failed["status"] == "ERROR"
+    assert unknown["operation"] == "other"
+    for entry in (failed, unknown):
+        assert set(entry) == {"event", "operation", "duration_ms", "status"}
+        assert entry["event"] == "attainly.span"
+        assert entry["duration_ms"] >= 0
 
 
 def test_telemetry_provider_fallback_to_console(monkeypatch):

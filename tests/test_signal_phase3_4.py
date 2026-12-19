@@ -163,6 +163,35 @@ class TestSignalsAPI:
         assert body["version"] == "1.0.0"
         assert body["count"] == 18
 
+    def test_failed_feed_is_visible_through_sync_history_and_recovery(self, client, monkeypatch):
+        # Only the upstream HTTP boundary is simulated. The actual application,
+        # repository, connector, parser and run ledger process three requests.
+        h = self._auth(client)
+        feed = "https://example.test/feed"
+        monkeypatch.setattr("cockpit.api.signals.is_safe_fetch_url", lambda url: url == feed)
+        monkeypatch.setattr("engine.signals.connectors.rss.is_safe_fetch_url", lambda url: url == feed)
+        healthy = SafeFetchResult(feed, 200, b"<rss><channel/></rss>", "application/rss+xml")
+        upstream = iter([healthy, SafeFetchResult(feed, 503, b"", ""), healthy])
+        monkeypatch.setattr("engine.signals.connectors.rss.safe_fetch", lambda url: next(upstream))
+        result = client.post("/api/signals/sources", json={
+            "connector_kind": "rss", "name": "Status feed", "feed_url": feed,
+        }, headers=h)
+        source = "/api/signals/sources/" + result.json()["source_id"]
+        assert client.post(source + "/sync", headers=h).json()["ok"] is True
+        first = client.get(source + "/health", headers=h).json()["last_success_at"]
+        assert first
+        failed = client.post(source + "/sync", headers=h).json()
+        assert failed["ok"] is False and "503" in failed["error"]
+        state = client.get(source + "/health", headers=h).json()
+        assert state["status"] == "error" and state["last_success_at"] == first
+        assert state["error_state"] == state["recent_runs"][0]["error_state"] == failed["error"]
+        assert client.get("/api/signals/sources", headers=h).json()["sources"][0]["health"]["status"] == "error"
+        assert client.post(source + "/sync", headers=h).json()["ok"] is True
+        recovered = client.get(source + "/health", headers=h).json()
+        assert recovered["status"] == "healthy" and recovered["error_state"] is None
+        assert [r["error_state"] for r in recovered["recent_runs"]] == [None, failed["error"], None]
+        assert len({r["id"] for r in recovered["recent_runs"]}) == 3
+
     def test_create_rss_source_blocks_ssrf_url(self, client):
         h = self._auth(client)
         r = client.post("/api/signals/sources", json={

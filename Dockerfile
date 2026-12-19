@@ -20,9 +20,20 @@ COPY cockpit/ ./cockpit/
 COPY chrome-extension/ ./chrome-extension/
 COPY asgi.py celery_worker.py ./
 COPY --from=frontend /app/cockpit/static/dashboard/ ./cockpit/static/dashboard/
+COPY scripts/web_entrypoint.sh /web_entrypoint.sh
+# Beat writes its schedule under the working directory. Leave installed
+# packages and the source files root-owned and run all services as the app user.
 RUN python -m compileall -q engine cockpit asgi.py celery_worker.py && \
+    groupadd --gid 10001 attainly && \
+    useradd --uid 10001 --gid attainly --create-home --shell /usr/sbin/nologin attainly && \
+    chown attainly:attainly /app && chmod +x /web_entrypoint.sh
+USER 10001:10001
+RUN test -x /web_entrypoint.sh && \
     DATABASE_URL=sqlite:///:memory: AUTOREACH_DISABLE_TELEMETRY=1 LITELLM_LOCAL_MODEL_COST_MAP=True \
-    python -c "import asgi, celery_worker; assert 'engine.tick_all_active' in celery_worker.celery_app.tasks"
+    python -c "import os, tempfile, asgi, celery_worker; from celery.beat import PersistentScheduler; \
+    app = celery_worker.celery_app; assert os.getuid() == 10001 and 'engine.tick_all_active' in app.tasks; \
+    d = tempfile.TemporaryDirectory(dir='.'); scheduler = PersistentScheduler(app=app, schedule_filename=d.name + '/schedule'); \
+    assert 'tick-all-active' in scheduler.schedule; scheduler.close(); d.cleanup()"
 
 ENV PYTHONUNBUFFERED=1 \
     PORT=8080 \
@@ -31,6 +42,4 @@ EXPOSE 8080
 
 # Web default: bind 0.0.0.0:$PORT via gunicorn uvicorn.workers.UvicornWorker (Azure ingress targetPort=8080).
 # Worker/beat override command+args to celery — this entrypoint is not used there.
-COPY scripts/web_entrypoint.sh /web_entrypoint.sh
-RUN chmod +x /web_entrypoint.sh
 ENTRYPOINT ["/web_entrypoint.sh"]
