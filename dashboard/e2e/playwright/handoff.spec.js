@@ -27,7 +27,7 @@ async function checkWidths(page) {
   }
 }
 
-test("the anonymous saved checker reconciles opt-outs without HTTP and clears sensitive results", async ({ page, context }) => {
+test("the anonymous saved checker reconciles opt-outs without HTTP and clears sensitive results", async ({ page, context, browserName }) => {
   const directory = await mkdtemp(join(tmpdir(), "handoff-"));
   const browserErrors = [];
   page.on("pageerror", (e) => browserErrors.push(e.message));
@@ -40,7 +40,9 @@ test("the anonymous saved checker reconciles opt-outs without HTTP and clears se
     const saved = await download(page, "Save offline copy");
     const file = join(directory, saved.suggestedFilename());
     await saved.saveAs(file);
-    await context.setOffline(true);
+    // WebKit blocks file: navigation under setOffline. Deny network routes explicitly.
+    await page.route(/^https?:/i, (route) => route.abort());
+    if (browserName !== "webkit") await context.setOffline(true);
     const requests = [];
     context.on("request", (r) => { if (/^https?:/i.test(r.url())) requests.push(r.method()); });
     await page.goto(pathToFileURL(file).href);

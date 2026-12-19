@@ -76,6 +76,15 @@ def _proposed_calendar_slots(store, engagement_id: str) -> str:
         return ""
 
 
+def read_thread_metadata(gmail, thread_id: str):
+    """Read one known provider thread, without searching or downloading the inbox."""
+    return gmail.users().threads().get(
+        userId="me", id=thread_id, format="metadata",
+        metadataHeaders=["From", "To", "Subject", "Message-ID", "In-Reply-To", "References",
+                         "Date", "Auto-Submitted", "Content-Type"],
+    ).execute()
+
+
 class GmailReplyDetector:
     """
     Polls Gmail for replies to outbound messages.
@@ -230,13 +239,7 @@ class GmailReplyDetector:
         result.threads_polled += 1
 
         try:
-            thread = (
-                gmail.users()
-                .threads()
-                .get(userId="me", id=thread_id, format="metadata",
-                     metadataHeaders=["From", "Subject", "Message-ID", "Date", "Auto-Submitted", "Content-Type"])
-                .execute()
-            )
+            thread = read_thread_metadata(gmail, thread_id)
         except Exception as exc:
             err = repr(exc)
             if any(s in err for s in ("404", "Not Found")):

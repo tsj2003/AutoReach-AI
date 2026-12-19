@@ -3,8 +3,11 @@ import { Link, useSearchParams } from "react-router-dom";
 import { api, getTenantId } from "../api/client.js";
 import { connectGoogle } from "../api/connectGoogle.js";
 import useResource from "../api/useResource.js";
+import { useAuth } from "../contexts/AuthContext.jsx";
+import MailboxCheck from "../components/MailboxCheck.jsx";
 
 function callbackError(code) {
+  if (code === "wrong_account") return "Choose the same Google account you selected in Mailboxes. No connection was changed.";
   if (code === "access_denied") return "Google access was declined or blocked. Check your account permissions and try again.";
   if (code === "invalid_or_expired_state") return "The connection expired. Start again in this browser.";
   if (["missing_client_secret", "redirect_uri_mismatch"].includes(code)) return "Ask your workspace administrator to check the Google integration.";
@@ -25,6 +28,7 @@ function returnCampaign(params) {
 }
 
 export default function Mailboxes() {
+  const { user } = useAuth();
   const [params] = useSearchParams();
   const [back] = useState(() => returnCampaign(params));
   const mail = useResource("/api/mailboxes");
@@ -37,7 +41,13 @@ export default function Mailboxes() {
     return "Back from Google. Check the account and readiness below before starting a campaign.";
   });
   const rows = mail.data || [];
+  const showCheck = user?.role === "owner" && rows.length > 0;
+  const check = useResource(showCheck ? "/api/mailbox-check" : null);
   const disabled = Boolean(busy) || mail.loading;
+  function refresh() {
+    mail.refresh();
+    check.refresh();
+  }
 
   async function run(action, operation) {
     if (disabled) return;
@@ -47,7 +57,7 @@ export default function Mailboxes() {
     try {
       const result = await operation();
       if (result) setNotice(result);
-      if (action !== "connect") mail.refresh();
+      if (action !== "connect") refresh();
     } catch (e) {
       setError(e.message);
     } finally {
@@ -55,14 +65,14 @@ export default function Mailboxes() {
     }
   }
 
-  function connect() {
+  function connect(mailboxId) {
     run("connect", async () => {
       try {
         const key = `review:${getTenantId()}`;
         if (back) sessionStorage.setItem(key, JSON.stringify({ id: back, expires: Date.now() + 20 * 60000 }));
         else sessionStorage.removeItem(key);
       } catch { /* Connection also works without session storage. */ }
-      await connectGoogle("mailboxes");
+      await connectGoogle("mailboxes", mailboxId);
       return "Opening Google…";
     });
   }
@@ -93,10 +103,9 @@ export default function Mailboxes() {
           <p className="muted">Give Attainly permission to send approved emails and read replies. Signing in with Google is a separate step.</p>
         </div>
         <div className="actions">
-          <button className="btn" onClick={mail.refresh} disabled={disabled}>{mail.loading ? "Checking…" : "Refresh"}</button>
-          <button className="btn primary" disabled={disabled} onClick={connect}>
-            {busy === "connect" ? "Connecting…" : rows.some((m) => m.status === "active" && !m.ready_for_campaign)
-              ? "Reconnect Gmail" : "Connect Gmail"}
+          <button className="btn" onClick={refresh} disabled={disabled}>{mail.loading ? "Checking…" : "Refresh"}</button>
+          <button className="btn primary" disabled={disabled} onClick={() => connect()}>
+            {busy === "connect" ? "Connecting…" : "Connect Gmail"}
           </button>
         </div>
       </div>
@@ -109,6 +118,8 @@ export default function Mailboxes() {
           <Link to={back ? `/campaigns/${back}?setup=1` : "/campaigns"}>{back ? "Review campaign" : "View campaigns"}</Link>
         </section>
       )}
+      {showCheck && <MailboxCheck resource={check} rows={rows} disabled={disabled || Boolean(mail.error)}
+        setBusy={setBusy} refresh={refresh} />}
       {rows.map((m) => (
         <article className="card mailbox" key={m.id}>
           <div className="section-head">
@@ -122,6 +133,10 @@ export default function Mailboxes() {
             <p className="notice">Reconnect this account and grant permission to send messages and read replies.</p>
           )}
           <div className="actions">
+            {m.provider === "gmail" && (
+              <button className="btn" disabled={disabled} onClick={() => connect(m.id)}
+                aria-label={`Reconnect Gmail for ${m.email_address}`}>Reconnect Gmail</button>
+            )}
             {["paused", "active"].includes(m.status) && (
               <button className="btn" disabled={disabled} onClick={() => change(m)}>{m.status === "paused" ? "Resume" : "Pause"}</button>
             )}

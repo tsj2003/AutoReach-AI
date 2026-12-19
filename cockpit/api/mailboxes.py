@@ -83,6 +83,7 @@ def encode_mailbox_oauth_state(ctx: dict) -> str:
         "redirect_uri": (ctx.get("redirect_uri") or "").strip(),
         "tenant_id": ctx.get("tenant_id"),
         "user_id": ctx.get("user_id"),
+        "mailbox_id": ctx.get("mailbox_id"),
         "exp": int(time.time()) + _OAUTH_STATE_TTL_SEC,
         "nonce": secrets.token_urlsafe(8),
     }
@@ -177,6 +178,7 @@ def _google_flow(*, client_id: str, client_secret: str, redirect_uri: str, state
 
 
 class ConnectStart(BaseModel):
+    mailbox_id: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
     redirect_uri: str | None = None
@@ -305,7 +307,13 @@ def connect_start(
     limits = get_plan_limits(current_user.plan)
     existing = store.list_mailboxes(current_user.tenant_id)
     active = [m for m in existing if m.status != "revoked"]
-    if len(active) >= limits.max_mailboxes:
+    target = None
+    if body.mailbox_id:
+        target = next((m for m in active if m.id == body.mailbox_id and m.provider == "gmail"
+                       and (m.user_id == current_user.user_id or (not m.user_id and current_user.is_owner()))), None)
+        if not target:
+            raise HTTPException(404, "Choose your own connected Gmail account to reconnect.")
+    elif len(active) >= limits.max_mailboxes:
         raise HTTPException(
             403,
             f"Plan '{limits.plan}' allows {limits.max_mailboxes} mailbox(es). Upgrade to add more.",
@@ -326,6 +334,7 @@ def connect_start(
         "redirect_uri": redirect_uri,
         "tenant_id": current_user.tenant_id,
         "user_id": current_user.user_id,
+        "mailbox_id": target.id if target else None,
     }
     state = encode_mailbox_oauth_state(pending_ctx)
 
@@ -336,6 +345,7 @@ def connect_start(
 
     auth_url, _ = flow.authorization_url(
         access_type="offline", prompt="consent", state=state,
+        **({"login_hint": target.email_address} if target else {}),
     )
     return {"authorization_url": auth_url, "state": state}
 
@@ -381,6 +391,10 @@ def connect_callback(
         if not email:
             return _oauth_error_redirect("account_email_unavailable")
         existing = _mailbox_for_email(store, ctx["tenant_id"], email)
+        target_id = ctx.get("mailbox_id")
+        if target_id and (not existing or existing.id != target_id or existing.status == "revoked"
+                          or existing.provider != "gmail" or existing.user_id not in (None, ctx["user_id"])):
+            return _oauth_error_redirect("wrong_account")
         existing_info = dict(existing.credentials_json or {}) if existing else None
         info = authorized_user_info_from_credentials(
             creds,
@@ -392,7 +406,12 @@ def connect_callback(
         if not sendable:
             return _oauth_error_redirect("missing_refresh_token")
         now = datetime.now(timezone.utc)
-        if existing:
+        if existing and existing.status != "revoked":
+            # Partial update. The operator may have paused it or sent mail during consent.
+            if not store.renew_gmail(existing, user_id=ctx["user_id"], credentials_json=info,
+                                     client_id=client_id, client_secret=client_secret):
+                return _oauth_error_redirect("wrong_account")
+        elif existing:
             mailbox = Mailbox(
                 id=existing.id,
                 tenant_id=existing.tenant_id,
@@ -427,7 +446,8 @@ def connect_callback(
                 status="active",
                 created_at=now, updated_at=now,
             )
-        store.save_mailbox(mailbox)
+        if not existing or existing.status == "revoked":
+            store.save_mailbox(mailbox)
         has_refresh = bool(str(info.get("refresh_token") or "").strip())
     except Exception as exc:
         log.exception("mailbox OAuth callback failed")

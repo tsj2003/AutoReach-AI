@@ -344,6 +344,7 @@ def create_app(*, db_url: str | None = None) -> FastAPI:
     from cockpit.api.billing import router as billing_api_router
     from cockpit.api.dashboard import router as dashboard_api_router
     from cockpit.api.mailboxes import router as mailboxes_api_router
+    from cockpit.api.mailbox_check import router as mailbox_check_router
     from cockpit.api.market import router as market_api_router
     from cockpit.api.calendar import router as calendar_api_router
     from cockpit.api.orphaned import router as orphaned_api_router
@@ -413,6 +414,7 @@ def create_app(*, db_url: str | None = None) -> FastAPI:
     app.include_router(billing_api_router)
     app.include_router(dashboard_api_router)
     app.include_router(mailboxes_api_router)
+    app.include_router(mailbox_check_router)
     app.include_router(market_api_router)
     app.include_router(calendar_api_router)
     app.include_router(orphaned_api_router)

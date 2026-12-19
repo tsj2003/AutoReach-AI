@@ -270,6 +270,7 @@ class GoogleCalendarService:
         description: str = "",
         timezone_name: str = "UTC",
         create_meet: bool = True,
+        mailbox_check_id: str | None = None,
     ) -> BookedEvent:
         mailbox = self.resolve_mailbox()
         _zone(timezone_name)
@@ -291,6 +292,8 @@ class GoogleCalendarService:
         # lets the provider recognize the same invitation after a network retry.
         identity = "\n".join((self._tenant_id, mailbox.id, attendee_email, start.isoformat(), end.isoformat()))
         event_id = hashlib.sha256(identity.encode()).hexdigest()
+        if mailbox_check_id:
+            event_id = mailbox_check_event_id(mailbox_check_id)
 
         display = (prospect_name or "").strip() or attendee_email.split("@")[0]
         summary = (title or "").strip() or f"Attainly intro with {display}"
@@ -313,6 +316,11 @@ class GoogleCalendarService:
             "attendees": [{"email": attendee_email, "displayName": display}],
             "reminders": {"useDefault": True},
         }
+        if mailbox_check_id:
+            event["extendedProperties"] = {"private": {"attainlyMailboxCheck": mailbox_check_id}}
+            event["reminders"] = {"useDefault": False}
+            event["guestsCanInviteOthers"] = False
+            event["visibility"] = "private"
         if create_meet:
             event["conferenceData"] = {
                 "createRequest": {
@@ -353,6 +361,10 @@ class GoogleCalendarService:
             start_iso=start.isoformat(),
             end_iso=end.isoformat(),
         )
+
+
+def mailbox_check_event_id(check_id: str) -> str:
+    return hashlib.sha256(("attainly-mailbox-check:" + check_id).encode()).hexdigest()
 
 
 def _overlaps_busy(

@@ -252,6 +252,35 @@ mailboxes_table = Table(
 )
 
 
+# One owner-approved, fixed internal check per workspace per UTC day. No
+# contacts, campaign jobs, message bodies, grants or arbitrary recipients.
+mailbox_checks = Table(
+    "mailbox_checks", metadata,
+    Column("id", String, primary_key=True),
+    Column("tenant_id", String, nullable=False),
+    Column("user_id", String, nullable=False),
+    Column("day", String, nullable=False),
+    Column("sender_id", String, nullable=False),
+    Column("recipient_id", String, nullable=False),
+    Column("pair_digest", String, nullable=False),
+    Column("state", String, nullable=False),
+    Column("message_id", String),
+    Column("thread_id", String),
+    Column("reply_id", String),
+    Column("classification", String),
+    Column("triage", String),
+    Column("draft_ready", Boolean),
+    Column("calendar_start", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("tenant_id", "day", name="uq_mailbox_check_day"),
+)
+
+
+def check_scope(tenant_id: str) -> str:
+    return "mailbox-check:" + tenant_id
+
+
 # Provider I/O happens outside the transaction. Outstanding and ambiguous
 # requests consume capacity until reconciled. A unique job may never send twice.
 delivery_reservations = Table(
@@ -1018,6 +1047,22 @@ class SqliteStore:
         with self._holder.conn() as c:
             return [_row_to_mailbox(r) for r in c.execute(stmt).all()]
 
+    def renew_gmail(self, mailbox, *, user_id: str, credentials_json: dict,
+                    client_id: str, client_secret: str) -> bool:
+        """Refresh a connection without changing its address, volume counters or pause state."""
+        m = mailboxes_table.c
+        with self._holder.conn() as c:
+            return c.execute(mailboxes_table.update().where(
+                m.id == mailbox.id, m.tenant_id == mailbox.tenant_id, m.provider == "gmail",
+                m.email_address == mailbox.email_address, m.status != "revoked",
+                (m.user_id == user_id) | m.user_id.is_(None),
+            ).values(
+                user_id=user_id, credentials_json=encrypt_json_blob(dict(credentials_json)),
+                oauth_client_id=client_id, oauth_client_secret=encrypt_text(client_secret),
+                last_error=case((m.status == "paused", m.last_error), else_=None),
+                updated_at=datetime.now(timezone.utc),
+            )).rowcount == 1
+
     def update_mailbox_credentials(self, mailbox_id: str, *, credentials_json: dict) -> None:
         with self._holder.conn() as c:
             c.execute(mailboxes_table.update().where(mailboxes_table.c.id == mailbox_id).values(
@@ -1049,6 +1094,27 @@ class SqliteStore:
     def delivery_count(self, engagement_id: str, now: datetime) -> int:
         with self._holder.conn() as c:
             return self._deliveries(c, [engagement_id], now)
+
+    @classmethod
+    def _workspace_limit_reached(cls, c, tenant_id: str, now: datetime) -> bool:
+        tenant = c.execute(select(tenants_table.c.plan, tenants_table.c.trial_ends_at)
+                           .where(tenants_table.c.id == tenant_id)).first()
+        scopes = select(engagements_table.c.id).where(
+            engagements_table.c.tenant_id == tenant_id,
+        ).union_all(select(literal(check_scope(tenant_id))))
+        return cls._deliveries(c, scopes, now) >= get_plan_limits(effective_plan(tenant, now=now)).max_emails_per_day
+
+    @staticmethod
+    def _take_mailbox_slot(c, mb, now: datetime) -> bool:
+        from engine.services.mailbox_health import effective_daily_cap
+        last = _ensure_utc(mb.last_send_reset or mb.created_at)
+        count = mb.emails_sent_today if last.date() == now.date() else 0
+        if count >= effective_daily_cap(mb):
+            return False
+        c.execute(mailboxes_table.update().where(mailboxes_table.c.id == mb.id).values(
+            emails_sent_today=count + 1, last_send_reset=now, updated_at=now,
+        ))
+        return True
 
     def reserve_delivery(
         self, job_id: str, engagement_id: str, mailbox_id: Optional[str], *,
@@ -1085,13 +1151,8 @@ class SqliteStore:
             decision = evaluate_send_policy(eng.metadata_json or {}, self._deliveries(c, [engagement_id], now), now)
             if not decision.allowed:
                 return decision
-            if tenant_id:
-                tenant = c.execute(select(tenants_table.c.plan, tenants_table.c.trial_ends_at)
-                                   .where(tenants_table.c.id == tenant_id)).first()
-                plan = effective_plan(tenant, now=now)
-                campaigns = select(engagements_table.c.id).where(engagements_table.c.tenant_id == tenant_id)
-                if self._deliveries(c, campaigns, now) >= get_plan_limits(plan or "free").max_emails_per_day:
-                    return RateLimitDecision(False, "Workspace daily send cap reached.")
+            if tenant_id and self._workspace_limit_reached(c, tenant_id, now):
+                return RateLimitDecision(False, "Workspace daily send cap reached.")
             if eng.monthly_budget_cents is not None:
                 # Each Gmail acceptance has a one-cent internal cost allocation.
                 # Count requests that have not yet produced a ledger debit too.
@@ -1110,7 +1171,7 @@ class SqliteStore:
                     return RateLimitDecision(False, "Recipient is no longer eligible.")
             if mailbox_id:
                 m = mailboxes_table.c
-                mb = c.execute(select(m.status, m.tenant_id, m.provider, m.email_address, m.max_emails_per_day, m.warmup_day,
+                mb = c.execute(select(m.id, m.status, m.tenant_id, m.provider, m.email_address, m.max_emails_per_day, m.warmup_day,
                                       m.emails_sent_today, m.last_send_reset, m.created_at)
                                .where(m.id == mailbox_id).with_for_update()).first()
                 if not mb or mb.tenant_id != tenant_id or mb.status not in {"active", "warming"} or mb.provider != "gmail":
@@ -1119,14 +1180,8 @@ class SqliteStore:
                 if check and (check.get("is_safe_to_send") is not True
                               or mb.email_address.rpartition("@")[2].lower() != str(check.get("domain") or "").lower()):
                     return RateLimitDecision(False, "Sending domain has not passed the campaign checks.")
-                last = _ensure_utc(mb.last_send_reset or mb.created_at)
-                count = mb.emails_sent_today if last.date() == now.date() else 0
-                from engine.services.mailbox_health import effective_daily_cap
-                if count >= effective_daily_cap(mb):
+                if not self._take_mailbox_slot(c, mb, now):
                     return RateLimitDecision(False, "Mailbox daily send cap reached.")
-                c.execute(mailboxes_table.update().where(m.id == mailbox_id).values(
-                    emails_sent_today=count + 1, last_send_reset=now, updated_at=now,
-                ))
             c.execute(delivery_reservations.insert().values(
                 job_id=job_id, engagement_id=engagement_id, mailbox_id=mailbox_id, outcome="running", created_at=now,
             ))

@@ -1,9 +1,10 @@
 import { api } from "./client.js";
 
-export async function connectGoogle(service) {
+export async function connectGoogle(service, mailboxId) {
   const path = service === "calendar" ? "/api/calendar/connect" : "/api/mailboxes/connect";
   try {
     const result = await api.post(`${path}/start`, {
+      ...(mailboxId ? { mailbox_id: mailboxId } : {}),
       redirect_uri: `${window.location.origin}${path}/callback`,
     });
     const target = new URL(result.authorization_url);

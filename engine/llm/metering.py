@@ -35,6 +35,13 @@ def metered_draft(
     if result.estimated_cost_cents <= 0:
         ledger.release_cost(cost_id)
         return result
+    record_draft_cost(result, ledger=ledger, engagement_id=engagement_id, purpose=purpose,
+                      job_id=job_id, cost_id=cost_id, step=step)
+    return result
+
+
+def record_draft_cost(result, *, ledger, engagement_id, purpose, job_id, cost_id, step=None):
+    """Post usage after a single durable reservation, including an internal mailbox check."""
     ledger.debit(CostEntry(
         id=cost_id, engagement_id=engagement_id, job_id=job_id, category="llm",
         amount_cents=result.estimated_cost_cents,
@@ -45,4 +52,3 @@ def metered_draft(
             "prompt_tokens": result.prompt_tokens, "output_tokens": result.output_tokens,
         },
     ))
-    return result

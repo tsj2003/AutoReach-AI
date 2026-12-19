@@ -32,9 +32,12 @@ logger = logging.getLogger(__name__)
 class DbTokenStore:
     """Per-mailbox token store backed by the engine's Store."""
 
-    def __init__(self, *, store, mailbox_id: str) -> None:
+    def __init__(self, *, store, mailbox_id: str, read_only: bool = False) -> None:
         self._store = store
         self._mailbox_id = mailbox_id
+        # Diagnostics must not revoke a sender, clear a pause or overwrite a
+        # newer grant on an unsuccessful provider check.
+        self._read_only = read_only
 
     @property
     def mailbox_id(self) -> str:
@@ -87,6 +90,8 @@ class DbTokenStore:
         return creds
 
     def save(self, credentials: "object") -> None:
+        if self._read_only:
+            return
         mailbox = self._store.get_mailbox(self._mailbox_id)
         if mailbox is None:
             return
@@ -99,6 +104,8 @@ class DbTokenStore:
         self._store.update_mailbox_credentials(self._mailbox_id, credentials_json=dict(info))
 
     def _record_send_error(self, reason: str) -> None:
+        if self._read_only:
+            return
         mailbox = self._store.get_mailbox(self._mailbox_id)
         if mailbox is None:
             return
@@ -108,6 +115,8 @@ class DbTokenStore:
         )
 
     def mark_invalid(self, reason: str) -> None:
+        if self._read_only:
+            return
         self._store.update_mailbox_status(self._mailbox_id, status="revoked", last_error=reason[:500])
 
     def is_invalid(self) -> bool:

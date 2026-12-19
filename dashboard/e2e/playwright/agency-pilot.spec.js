@@ -57,7 +57,7 @@ async function recheck(page, next, count=3) {
   await button(page,"Run new check").click();
 }
 
-test("the hosted checker links to a self-contained agency review that runs and verifies a sample offline", async ({page,context}) => {
+test("the hosted checker links to a self-contained agency review that runs and verifies a sample offline", async ({page,context,browserName}) => {
   const home = await mkdtemp(join(tmpdir(),"agency-saved-"));
   try {
     await page.goto("/app/handoff.html");
@@ -75,7 +75,10 @@ test("the hosted checker links to a self-contained agency review that runs and v
     const bytes = await readFile(local);
     expect(bytes.equals(await readFile("../cockpit/static/dashboard/agency.html"))).toBe(true);
     const calls = [];
-    await context.setOffline(true);
+    // WebKit also blocks navigation to file: when Playwright emulates offline.
+    // Deny every HTTP(S) request and count attempts in all browsers.
+    await page.route(/^https?:/i, (route) => route.abort());
+    if (browserName !== "webkit") await context.setOffline(true);
     context.on("request", (r) => { if (/^https?:/i.test(r.url())) calls.push(r.method()); });
     await page.goto(pathToFileURL(local).href);
     await expect(page.getByText("Offline copy",{exact:true})).toBeVisible();
