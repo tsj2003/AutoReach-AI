@@ -1,6 +1,7 @@
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { money } from "../api/campaign.js";
 import useResource from "../api/useResource.js";
+import { MailboxAlert } from "../components/ReplyMonitor.jsx";
 
 export default function Dashboard() {
   const [params] = useSearchParams();
@@ -37,6 +38,7 @@ export default function Dashboard() {
         <p key={label} className="error" role="alert">Couldn’t load {label}. {resource.error} <button className="btn" onClick={resource.refresh}>Retry</button></p>
       ))}
       {summary.loading && <p role="status">Loading campaign activity…</p>}
+      {!mail.error && <MailboxAlert mailboxes={mail.data} />}
       {totals && (
         <>
           <section className="card overview-next">
@@ -51,7 +53,7 @@ export default function Dashboard() {
           </section>
           {ready === 0 && <p className="notice">No Gmail mailbox is ready for campaigns. <Link to="/operations/mailboxes">Review mailboxes</Link></p>}
           {atLimit && <p className="notice">You’re using all {limits.campaigns_limit} campaign slots. <Link to="/billing">Review usage</Link></p>}
-          <div className="section-head"><h2>All-time outcomes</h2></div>
+          <div className="section-head"><h2>All-time outcomes</h2><Link to="/evidence">Compare segments</Link></div>
           <div className="stat-grid">
             {cards.map(([label, value]) => (
               <div key={label} className="stat-card">

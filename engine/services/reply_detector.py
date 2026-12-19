@@ -45,6 +45,7 @@ class ReplyDetectionResult:
 
     prospects_scanned: int = 0
     threads_polled: int = 0
+    threads_read: int = 0
     replies_recorded: int = 0
     auto_responders: int = 0
     duplicates_skipped: int = 0
@@ -110,6 +111,7 @@ class GmailReplyDetector:
         gemini: Optional[GeminiClient] = None,
         gmail_build: Optional[Callable] = None,  # for tests
         mailbox_id: Optional[str] = None,
+        monitor_version: Optional[str] = None,
     ) -> None:
         self._store = store
         self._events = events
@@ -120,6 +122,7 @@ class GmailReplyDetector:
         self._gemini = gemini
         self._gmail_build = gmail_build
         self._mailbox_id = mailbox_id
+        self._monitor_version = monitor_version
 
     # ─── Public API ─────────────────────────────────────────────────────
 
@@ -146,6 +149,9 @@ class GmailReplyDetector:
             return result
         except TokenInvalid as exc:
             result.token_invalid = True
+            if self._monitor_version:
+                result.errors.append("Reconnect the sending account.")
+                return result
             self._events.emit(
                 Event(
                     id=_new_id("ev"),
@@ -167,6 +173,9 @@ class GmailReplyDetector:
 
         for prospect, thread_id in candidates:
             try:
+                if self._monitor_version and not self._still_monitoring(engagement_id):
+                    result.errors.append("Reply monitoring stopped.")
+                    break
                 self._poll_one_thread(
                     engagement_id=engagement_id,
                     prospect=prospect,
@@ -177,6 +186,9 @@ class GmailReplyDetector:
                 )
             except Exception as exc:
                 # Per-prospect resilience.
+                if self._monitor_version:
+                    result.errors.append("Thread could not be checked.")
+                    continue
                 logger.exception("reply detector failed on prospect %s", prospect.id)
                 result.errors.append(f"{prospect.email}: {exc}")
                 continue
@@ -192,14 +204,25 @@ class GmailReplyDetector:
 
         return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
+    def _still_monitoring(self, engagement_id):
+        from engine.storage.reply_monitor import generation
+        active = self._store.get_engagement(engagement_id)
+        return (active and active.status == "active"
+                and generation(self._store, self._mailbox_id) == self._monitor_version)
+
     def _iter_candidate_prospects(self, engagement_id: str, *, limit: int):
         if limit < 1:
             return
         key = f"reply_cursor:{engagement_id}:{self._mailbox_id or 'local'}"
+        if self._monitor_version:
+            key += ":scheduled"
+        def page(cursor):
+            return self._store.pollable_threads(engagement_id, self._mailbox_id, after=cursor, limit=limit + 1,
+                                                monitored=bool(self._monitor_version))
         after = self._store.get_kv(key) or ""
-        rows = self._store.pollable_threads(engagement_id, self._mailbox_id, after=after, limit=limit + 1)
+        rows = page(after)
         if not rows and after:
-            rows = self._store.pollable_threads(engagement_id, self._mailbox_id, after="", limit=limit + 1)
+            rows = page("")
         if after or len(rows) > limit:
             self._store.set_kv(key, rows[limit - 1][1] if len(rows) > limit else "")
         yield from rows[:limit]
@@ -238,18 +261,36 @@ class GmailReplyDetector:
     ) -> None:
         result.threads_polled += 1
 
+        if self._monitor_version:
+            from engine.storage.reply_monitor import accepted_messages
+            accepted = accepted_messages(self._store, engagement_id, prospect.id, self._mailbox_id, thread_id)
+            if not accepted:
+                result.errors.append("Missing original message receipt.")
+                return
         try:
             thread = read_thread_metadata(gmail, thread_id)
         except Exception as exc:
             err = repr(exc)
-            if any(s in err for s in ("404", "Not Found")):
+            if not self._monitor_version and any(s in err for s in ("404", "Not Found")):
                 # Thread deleted on the user's side — skip silently.
                 return
             raise
 
         messages = thread.get("messages", []) if isinstance(thread, dict) else []
+        if self._monitor_version:
+            if not self._still_monitoring(engagement_id):
+                raise ValueError("Reply monitoring stopped.")
+            if thread.get("id") != thread_id:
+                raise ValueError("Unexpected provider thread.")
+            start = next((i for i, msg in enumerate(messages) if msg.get("id") in accepted
+                          and address(_header(msg, "From")) == self._sender
+                          and address(_header(msg, "To")) == (prospect.email or "").casefold()), None)
+            if start is None:
+                raise ValueError("Original message unavailable.")
+            messages = messages[start:]
         if not messages:
             return
+        result.threads_read += 1
 
         # Find the original outbound message (first one from us) to ground
         # the LLM prompt. Falls back to empty strings if we can't find it.
@@ -272,6 +313,15 @@ class GmailReplyDetector:
             if self._sender and address(from_header) == self._sender:
                 # Our own message; skip.
                 continue
+            if self._monitor_version:
+                if "DRAFT" in (m.get("labelIds") or []):
+                    continue
+                if not self._still_monitoring(engagement_id):
+                    raise ValueError("Reply monitoring stopped.")
+                if (address(from_header) != (prospect.email or "").casefold()
+                        and "multipart/report" not in _header(m, "Content-Type").lower()):
+                    result.errors.append("Review an unmatched sender in Gmail.")
+                    continue
 
             # A mailbox-local provider ID is also the replay key for bounces and auto-replies.
             origin = self._mailbox_id or f"{engagement_id}:{self._sender}"
@@ -299,6 +349,9 @@ class GmailReplyDetector:
                 m = gmail.users().messages().get(userId="me", id=msg_id, format="full").execute()
                 if not isinstance(m, dict) or m.get("id") != msg_id:
                     raise ValueError("Inbound message could not be read. Retry the sync.")
+                if self._monitor_version and (m.get("threadId") != thread_id or
+                        address(_header(m, "From")) != address(from_header) or not self._still_monitoring(engagement_id)):
+                    raise ValueError("Inbound message no longer matches the authorized thread.")
             snippet = visible_reply(m)
             delivery = delivery_status(m, prospect.email or "")
             if delivery:
@@ -453,7 +506,7 @@ class TenantMailboxReplyDetector:
         self._gmail_build_factory = gmail_build_factory
 
     def poll(self, engagement_id: str, *, max_prospects: int = 200,
-             mailbox_id: Optional[str] = None) -> ReplyDetectionResult:
+             mailbox_id: Optional[str] = None, monitor_version: Optional[str] = None) -> ReplyDetectionResult:
         result = ReplyDetectionResult()
         tenant_id = self._tenant_id_for_engagement(engagement_id)
         if not tenant_id:
@@ -478,11 +531,14 @@ class TenantMailboxReplyDetector:
                 events=self._events,
                 ledger=self._ledger,
                 ops=self._ops,
+                # Background reads must keep a successful access refresh. The store uses
+                # compare-and-swap so older work cannot replace renewed offline consent.
                 token_store=DbTokenStore(store=self._store, mailbox_id=mailbox.id),
                 sender_email=mailbox.email_address,
                 gemini=self._gemini,
                 gmail_build=self._gmail_build_for(mailbox),
                 mailbox_id=mailbox.id,
+                monitor_version=monitor_version,
             )
             mailbox_result = detector.poll(engagement_id, max_prospects=max_prospects)
             self._merge_result(result, mailbox_result)
@@ -504,6 +560,7 @@ class TenantMailboxReplyDetector:
     def _merge_result(target: ReplyDetectionResult, source: ReplyDetectionResult) -> None:
         target.prospects_scanned += source.prospects_scanned
         target.threads_polled += source.threads_polled
+        target.threads_read += source.threads_read
         target.replies_recorded += source.replies_recorded
         target.auto_responders += source.auto_responders
         target.bounces_detected += source.bounces_detected

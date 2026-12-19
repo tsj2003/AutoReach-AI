@@ -1,13 +1,17 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import SavedSearches, { useSearchHistory } from "./SavedSearches.jsx";
+import BusinessBrief from "./BusinessBrief.jsx";
+import HiringWatches from "./HiringWatches.jsx";
+import { related, topicIndex } from "./recommend.js";
 import { roles } from "./watch.js";
 import Brief, { directoryData } from "./Brief.jsx";
 import { hiringBrief, roleFor, wantsJobs } from "./brief.js";
-import { columns, compareSegments, day, fmtDate, idOf, initialFilter, interpret, jobs, matchesFor, readSheet, search } from "./data.js";
+import { columns, compareSegments, day, fmtDate, idOf, initialFilter, interpret, jobs, matchesFor, readSheet, roleLabels, search, technologyFilters } from "./data.js";
 
 const sources = { technology: "Tech", cordis: "EU projects", hiring: "Hiring", csv: "My CSV" };
 const examples = {
-  technology: ["SaaS in the US", "Fintech in India", "AI companies in Germany", "SaaS in the US hiring sales"],
+  technology: ["SaaS in the US", "Fintech in India", "AI companies in Germany", "SaaS CEOs", "SaaS in the US hiring sales"],
   cordis: ["AI companies in Germany", "Upcoming projects", "Renewable energy SMEs in Spain"],
   hiring: ["Sales", "Marketing", "Software engineer"],
 };
@@ -69,12 +73,26 @@ function FilePanel({ sheet, load, clear, count }) {
   </section>;
 }
 
-export function Evidence({ row, now = Date.now() }) {
-  if (row.source === "technology") return <div className="mk-proof">
+function Leadership({ row, role }) {
+  if (!row.leaders?.length) return null;
+  const people = row.leaders.filter(p => !role || role === "any" || p.roles.includes(role));
+  return <details className="mk-leadership" key={role} open={Boolean(role)}>
+    <summary>{people.length} {people.length === 1 ? "person" : "people"} listed · {roleLabels[role] || "Public roles"}</summary>
+    <p className="small muted">Wikidata statements with references · {fmtDate(row.rolesAsOf)}.
+      Roles may be historical. Verify who works here and get permission before contacting anyone.</p>
+    <ul>{people.map(p => <li key={p.id}>
+      <External url={"https://www.wikidata.org/wiki/" + p.id}>{p.name}</External>
+      <span>{p.roles.map(prop => <External key={prop} url={row.url + "#" + prop}>{roleLabels[prop]} source</External>)}</span>
+    </li>)}</ul>
+  </details>;
+}
+
+export function Evidence({ row, now = Date.now(), role }) {
+  if (row.source === "technology") return <><div className="mk-proof">
     <div><strong>{row.title}</strong></div>
     <span>Directory match · no timing signal</span>
     <External url={row.url}>Wikidata</External>
-  </div>;
+  </div><Leadership row={row} role={role} /></>;
   if (row.source === "cordis") return <div className="mk-proof">
     <div><strong>{row.title}</strong> · {row.role === "coordinator" ? "Project coordinator" : "Project participant"}</div>
     <span>EC signed {fmtDate(row.date)} · {row.start > day(now) ? "Starts " : "Scheduled start "}{fmtDate(row.start)}</span>
@@ -91,7 +109,7 @@ export function Evidence({ row, now = Date.now() }) {
   </div>;
 }
 
-function SignalCard({ company, selected, onToggle, sheet, now, disabled, badge }) {
+export function SignalCard({ company, selected, onToggle, sheet, now, disabled, badge, similar, leadership }) {
   const { row, evidence, segment } = company;
   const fileContacts = matchesFor(sheet, row);
   const [limit, setLimit] = useState(4);
@@ -113,7 +131,7 @@ function SignalCard({ company, selected, onToggle, sheet, now, disabled, badge }
       </button>
     </div>
     {company.reason && <div className="mk-reason">{company.reason}</div>}
-    <Evidence row={row} now={now} />
+    <Evidence row={row} now={now} role={leadership} />
     {!!row.topics.length && <div className="mk-tags">
       {[segment, ...row.topics.filter((t) => t !== segment)].slice(0, 4).map((tag) => <span key={tag}>{tag}</span>)}
     </div>}
@@ -122,6 +140,8 @@ function SignalCard({ company, selected, onToggle, sheet, now, disabled, badge }
       {evidence.slice(1, limit).map((r) => <Evidence key={r.url || r.number} row={r} now={now} />)}
       {limit < evidence.length && <button className="btn small" onClick={() => setLimit(limit + 8)}>Show more evidence</button>}
     </details>}
+    {similar && row.topics.length > 0 && <button className="mk-text mk-similar" type="button"
+      aria-label={"Find similar companies to " + row.name} onClick={() => similar(row)}>Find similar companies</button>}
   </article>;
 }
 
@@ -211,6 +231,10 @@ function Filters({ source, filters, refine, locations, sheet }) {
       <option value="30">Past 30 days</option><option value="90">Past 90 days</option>
     </select></label>}
     <label>Exclude words<input {...field("exclude")} maxLength={120} placeholder="Any of these" /></label>
+    {source === "technology" && <label>Listed leadership<select {...field("leadership")}>
+      <option value="">All companies</option>
+      {Object.entries(roleLabels).map(([id, text]) => <option key={id} value={id}>{text}</option>)}
+    </select></label>}
     {sheet && <label>File contacts<select {...field("coverage")}>
       <option value="">Any match</option><option value="known">Possible contact</option>
       <option value="held">Only opted out</option><option value="missing">No contact</option>
@@ -229,6 +253,8 @@ function sourceInfo(source, index, remote, sheet) {
     <summary>Tech directory · snapshot {fmtDate(index.archiveDate)}</summary>
     <p>Selected companies labelled as software, tech or startups on Wikidata. These community-maintained country,
       domain and industry statements may be historical. Verify the business before making contact.</p>
+    {index.leadership && <p>{format(Object.keys(index.leadership.claims).length)} companies have at least one
+      referenced founder, CEO or chair statement. An empty record means no matching entry in this sample.</p>}
     <p>{index.credit} <External url={index.source}>Source and licence</External></p>
   </details>;
   if (source === "cordis" && index) return <details className="mk-info">
@@ -247,12 +273,17 @@ function sourceInfo(source, index, remote, sheet) {
   return null;
 }
 
-export default function Discover({ selected, onToggle, sheet, setSheet, now, onRefresh, active }) {
-  const [source, setSource] = useState("technology");
-  const [filters, setFilters] = useState(initialFilter);
+export default function Discover({ selected, onToggle, sheet, setSheet, now, onRefresh, active, user, draft, setDraft }) {
+  const { state } = useLocation();
+  const fromReport = ["technology", "cordis"].includes(state?.directory) &&
+    typeof state?.segment === "string" && state.segment.length <= 180;
+  const [source, setSource] = useState(fromReport ? state.directory : "technology");
+  const [filters, setFilters] = useState(fromReport ? { ...initialFilter, segment: state.segment } : initialFilter);
   const [open, setOpen] = useState(false);
   const [brief, setBrief] = useState("");
   const [pair, setPair] = useState(null);
+  const [seed, setSeed] = useState(null);
+  const resultsHeading = useRef(null);
   const planning = pair && !pair.opened;
   const [indexes, setIndexes] = useState({});
   const index = indexes[source];
@@ -315,8 +346,22 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
   const history = useSearchHistory({ source, role, filters, result,
     ready: !busy && !error && filters === filtersUsed && (hiring ? page === 1 && !remote?.stale : !!index),
     asOf: hiring ? remote?.checked * 1000 : Date.parse(index?.archiveDate) });
-  const visible = history.visible;
+  const directory = tech || source === "cordis";
+  const frequencies = useMemo(() => directory ? topicIndex(rows) : null, [rows, directory]);
+  const compared = useMemo(() => seed && frequencies && related(seed, history.visible, frequencies),
+    [seed, history.visible, frequencies]);
+  const visible = compared ? compared.results : history.visible;
+  function focusResults() {
+    requestAnimationFrame(() => {
+      resultsHeading.current?.focus({ preventScroll: true });
+      resultsHeading.current?.scrollIntoView({ block: "start" });
+    });
+  }
+  function similar(row) {
+    setSeed(row); setLimit(12); focusResults();
+  }
   function recheck(entry) {
+    setSeed(null);
     onRefresh();
     setPair(null);
     setIndexes((previous) => ({ ...previous, [entry.source]: undefined }));
@@ -328,6 +373,7 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
   const hasFilters = Object.keys(initialFilter).some((k) => filters[k] !== initialFilter[k] && k !== "order");
   const options = filters.place && !locations.includes(filters.place) ? [filters.place, ...locations] : locations;
   function reset() {
+    setSeed(null);
     setPair(null); setBrief(""); setFilters(initialFilter); setOpen(false); setLimit(12); setNotice("");
   }
   function changeSource(next) {
@@ -360,13 +406,18 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     setFilters(nextFilters); setBrief(""); setOpen(true); setLimit(12); setNotice("");
   }
   function apply(text) {
+    setSeed(null);
     const mixed = hiringBrief(text, source, locations);
     if (mixed?.problem) return setNotice(mixed.problem);
     if (mixed) return compare(mixed);
     setPair(null);
     const useHiring = !file && (hiring || wantsJobs(text));
-    const f = interpret(useHiring ? text.replace(/(?:^|[\s,;])(hiring|remote|roles?)(?=[\s,;:]|$)/gi, " ") : text,
+    let f = interpret(useHiring ? text.replace(/(?:^|[\s,;])(hiring|remote|roles?)(?=[\s,;:]|$)/gi, " ") : text,
       useHiring && !hiring ? [] : locations);
+    if (tech && !useHiring) {
+      try { f = technologyFilters(f); }
+      catch (error) { setNotice(error.message); return; }
+    }
     if ((!file && (f.min || f.max)) || ((file || tech || useHiring) && (f.small || f.window === "soon")) ||
         (tech && !useHiring && f.window)) {
       setNotice("Use the CSV for numeric team sizes. SME status and upcoming projects are available for EU projects only.");
@@ -412,7 +463,7 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
           {[filters.terms, filters.place, filters.small && "SME", filters.window === "soon" ? "Starts in 90 days" :
             filters.window && "Last " + filters.window + " days", filters.min && filters.min + "+ employees",
             filters.max && "Up to " + filters.max, filters.exclude && "Exclude " + filters.exclude,
-            filters.coverage && "Contact filter", filters.segment]
+            filters.coverage && "Contact filter", roleLabels[filters.leadership], filters.segment]
             .filter(Boolean).join(" · ")} · Edit
         </button>}
         {notice && <p className="notice" role="alert">{notice}</p>}
@@ -426,7 +477,11 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     </div>
     <div className="mk-helpers">
       {sourceInfo(source, index, remote, sheet)}
-      {!planning && <SavedSearches history={history} run={recheck} incomplete={hiring && page > 1} />}
+      {user && !planning && <HiringWatches key={"watches-" + user.tenant_id} preferredRole={role} Card={SignalCard}
+        {...{ selectedIds, onToggle, sheet, now, active }} />}
+      {user && directory && !planning && <BusinessBrief key={user.tenant_id} {...{ rows, filters, sheet, now, draft, setDraft, source }}
+        pick={query => { setPair(null); setSeed(null); refine(query); setBrief(query.terms); setOpen(true); focusResults(); }} />}
+      {!planning && !seed && <SavedSearches history={history} run={recheck} incomplete={hiring && page > 1} />}
     </div>
     {error && <div className="error mk-line" role="alert">{error}<button className="btn small" onClick={() => setRetry(retry + 1)}>Retry</button></div>}
     {hiring && remote?.stale && <p className="notice" role="status">Showing an earlier check because the latest update failed. Recheck each listing.</p>}
@@ -436,28 +491,43 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     {!planning && (rows.length > 0 || (!error && !busy && !file)) && <div className="mk-results" aria-busy={filters !== filtersUsed}>
       <Segments {...{ segments, filters, refine, total, known, sheet }} />
       <section className="mk-list">
+        {compared && <div className="mk-delta mk-comparison">
+          <div className="mk-line"><strong>Similar to {seed.name}</strong>
+            <button className="mk-text" onClick={() => similar(null)}>End comparison</button></div>
+          <p className="small">Matching within these results. Rarer shared {tech ? "categories" : "project topics"} rank first.
+            Country breaks ties. This measures similarity, not purchase intent.</p>
+          {compared.broadOnly && <p className="small">Only broad categories overlap. Check each source before shortlisting.</p>}
+          {!!(filters.terms || filters.segment) && <button className="mk-text" onClick={() => {
+            refine({ terms: "", segment: "" }); setBrief(""); history.setChangedOnly(false);
+          }}>Compare without keywords or segment</button>}
+        </div>}
         <div className="mk-line">
           <div role="status">
-            <h2>{format(visible.length)} {visible.length === 1 ? "company" : "companies"}</h2>
+            <h2 tabIndex={-1} ref={resultsHeading}>{format(visible.length)} {compared ? "similar " : ""}{visible.length === 1 ? "company" : "companies"}</h2>
             <span className="muted small">{history.filtered ? "Changed matches from " + format(result.length) + " companies" :
               tech ? "Wikidata directory" : format(records) + (file ? " CSV rows" : hiring ? " listings loaded" : " project links")}
               {filters.segment && " · " + filters.segment}</span>
           </div>
           <div className="mk-actions">
             {hasFilters && <button className="mk-text" onClick={reset}>Clear filters</button>}
-            {!tech && <select aria-label="Sort companies" value={filters.order} onChange={(e) => refine({ order: e.target.value })}>
+            {!tech && !compared && <select aria-label="Sort companies" value={filters.order} onChange={(e) => refine({ order: e.target.value })}>
               <option value="evidence">{file ? "Latest signal" : hiring ? "Most listings" : "Most projects"}</option>
               {!file && <option value="date">{filters.window === "soon" ? "Next start" : "Newest first"}</option>}
               <option value="name">Company A–Z</option>
             </select>}
           </div>
         </div>
-        {!result.length && <section className="mk-empty">
+        {compared && !visible.length && <section className="mk-empty">
+          <h3>No other companies share a topic in these results.</h3>
+          <p>Try widening your search or comparing another company.</p>
+        </section>}
+        {!compared && !result.length && <section className="mk-empty">
           <h3>No companies match these filters.</h3>
           <p>Try fewer words, a wider date range or another source. Unknown facts don’t pass a filter.</p>
           <button className="btn" onClick={reset}>Reset search</button>
         </section>}
-        {visible.slice(0, limit).map((company) => <SignalCard key={company.id} company={company}
+        {visible.slice(0, limit).map((company) => <SignalCard key={company.id} company={company} leadership={filtersUsed.leadership}
+          similar={directory ? similar : null}
           badge={history.diff?.badges.get(company.row.key)}
           disabled={filters !== filtersUsed || count >= 50} selected={selectedIds.has(company.id)} {...{ onToggle, sheet, now }} />)}
         {limit < visible.length && <button className="btn mk-more" onClick={() => setLimit(limit + 24)}>Show more companies</button>}

@@ -12,8 +12,11 @@ export default function AccountForm({ creating = false, companyFlow = false }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const site = params.get("onboarding_website")?.trim();
-  const target = companyFlow ? "/companies" : site ? `/explore?website=${encodeURIComponent(site)}` : creating ? "/explore" : "/";
-  const query = site ? `?onboarding_website=${encodeURIComponent(site)}` : "";
+  const pilot = !companyFlow && params.get("pilot") === "agency";
+  const privacy = !companyFlow && params.get("review") === "privacy";
+  const target = companyFlow ? "/companies" : privacy ? "/privacy#remove" : pilot ? "/evidence?view=pilot" :
+    site ? `/explore?website=${encodeURIComponent(site)}` : creating ? "/explore" : "/";
+  const query = pilot ? "?pilot=agency" : site ? `?onboarding_website=${encodeURIComponent(site)}` : "";
 
   async function submit(event) {
     event.preventDefault();
@@ -39,7 +42,8 @@ export default function AccountForm({ creating = false, companyFlow = false }) {
       <section className="auth-card">
         <Link className="auth-brand" to="/landing" aria-label="Attainly home"><AttainlyLogo size={39} /></Link>
         <h1 className="auth-title">{creating ? "Create your workspace" : "Welcome back"}</h1>
-        <p className="auth-sub">{companyFlow ? "Return to your shortlist after signing in. Your file stays in this tab." : site
+        <p className="auth-sub">{pilot ? "Review the agency pilot after signing in. Joining a workspace won’t place an order." :
+          companyFlow ? "Return to your shortlist after signing in. Your file stays in this tab." : site
           ? `Next, choose whether to use ${site} to prepare your first message.`
           : creating ? "Start with a message. Add contacts when you’re ready." : "Sign in to your Attainly workspace."}</p>
         {error && <p className="error" role="alert">{error}</p>}
@@ -75,6 +79,7 @@ export default function AccountForm({ creating = false, companyFlow = false }) {
           {creating && <p className="auth-trust">No card required. The free plan applies after the trial unless you upgrade.</p>}
         </form>
         <SocialAuth onError={setError} target={target} />
+        <p className="auth-foot"><Link to="/privacy" target="_blank" rel="noreferrer">Privacy and data use</Link></p>
         <p className="auth-foot">{creating ? (
           <>Already have an account? <Link to={companyFlow ? "/companies?account=login" : `/login${query}`}>Sign in</Link></>
         ) : (

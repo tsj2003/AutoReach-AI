@@ -38,6 +38,7 @@ class DbTokenStore:
         # Diagnostics must not revoke a sender, clear a pause or overwrite a
         # newer grant on an unsuccessful provider check.
         self._read_only = read_only
+        self._loaded = None
 
     @property
     def mailbox_id(self) -> str:
@@ -45,6 +46,7 @@ class DbTokenStore:
 
     def load(self) -> "object":
         mailbox = self._store.get_mailbox(self._mailbox_id)
+        self._loaded = mailbox
         if mailbox is None:
             raise TokenUnavailable(f"mailbox not found: {self._mailbox_id}")
         if mailbox.status == "revoked":
@@ -80,9 +82,17 @@ class DbTokenStore:
             try:
                 creds.refresh(Request())
             except RefreshError as exc:
-                self.mark_invalid(f"refresh failed: {exc}")
-                raise TokenInvalid(str(exc)) from exc
-            self.save(creds)
+                message = "Google could not renew access. Reconnect this mailbox."
+                denied = any(isinstance(part, dict) and part.get("error") == "invalid_grant" for part in exc.args)
+                if denied and not self._read_only:
+                    # Avoid trying a permanently declined refresh token on every scheduled pass.
+                    info["offline_grant"] = {**(info.get("offline_grant") or {}), "declined": True}
+                    self._store.finish_gmail_refresh(mailbox, credentials_json=info, error=message)
+                else:
+                    self._record_send_error(message)
+                raise TokenInvalid(message) from exc
+            if not self._save_if_current(creds):
+                raise TokenInvalid("Mailbox authorization changed during refresh. Check the connection again.")
         elif creds.expired:
             self._record_send_error(MISSING_REFRESH_TOKEN_ERROR)
             raise TokenInvalid(MISSING_REFRESH_TOKEN_ERROR)
@@ -90,34 +100,42 @@ class DbTokenStore:
         return creds
 
     def save(self, credentials: "object") -> None:
+        self._save_if_current(credentials)
+
+    def _save_if_current(self, credentials: "object") -> bool:
         if self._read_only:
-            return
-        mailbox = self._store.get_mailbox(self._mailbox_id)
+            return True
+        mailbox = self._loaded or self._store.get_mailbox(self._mailbox_id)
         if mailbox is None:
-            return
+            return False
         info = authorized_user_info_from_credentials(
             credentials,
             fallback_client_id=mailbox.oauth_client_id or "",
             fallback_client_secret=mailbox.oauth_client_secret or "",
             existing=dict(mailbox.credentials_json or {}),
         )
-        self._store.update_mailbox_credentials(self._mailbox_id, credentials_json=dict(info))
+        if mailbox.oauth_client_id and info.get("client_id") != mailbox.oauth_client_id:
+            return False
+        saved = self._store.finish_gmail_refresh(mailbox, credentials_json=info)
+        if saved:
+            from dataclasses import replace
+            self._loaded = replace(mailbox, credentials_json=dict(info))
+        return saved
 
     def _record_send_error(self, reason: str) -> None:
         if self._read_only:
             return
-        mailbox = self._store.get_mailbox(self._mailbox_id)
+        mailbox = self._loaded or self._store.get_mailbox(self._mailbox_id)
         if mailbox is None:
             return
-        status = getattr(mailbox, "status", None) or "active"
-        self._store.update_mailbox_status(
-            self._mailbox_id, status=status, last_error=(reason or "")[:500]
-        )
+        self._store.finish_gmail_refresh(mailbox, error=reason or "")
 
     def mark_invalid(self, reason: str) -> None:
         if self._read_only:
             return
-        self._store.update_mailbox_status(self._mailbox_id, status="revoked", last_error=reason[:500])
+        mailbox = self._loaded or self._store.get_mailbox(self._mailbox_id)
+        if mailbox:
+            self._store.finish_gmail_refresh(mailbox, error=reason, revoke=True)
 
     def is_invalid(self) -> bool:
         mailbox = self._store.get_mailbox(self._mailbox_id)

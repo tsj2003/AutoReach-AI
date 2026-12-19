@@ -150,7 +150,9 @@ def _job_action_dict(job, store) -> dict[str, Any]:
         "company": payload.get("company") or (prospect.company if prospect else None),
         "subject": rendered_subject or payload.get("subject") or payload.get("subject_template", "")[:80],
         "body_text": rendered_body or payload.get("body_text", ""),
-        "copy_quality_error": payload.get("copy_quality_error") or getattr(job, "last_error", None),
+        "copy_quality_error": payload.get("copy_quality_error") or (
+            None if (job.result or {}).get("policy_blocked") else getattr(job, "last_error", None)),
+        "send_hold": job.last_error if (job.result or {}).get("policy_blocked") else None,
         "prospect_id": job.prospect_id,
         "deliverability_risk": risk,
         "signal_stack": research.get("signal_stack") if isinstance(research, dict) else None,
@@ -160,6 +162,7 @@ def _job_action_dict(job, store) -> dict[str, Any]:
         "edited": payload.get("edited", False),
         "channel": payload.get("channel") or "email",
         "step_type": payload.get("step_type"),
+        "step": payload.get("step", 1),
         "scoring": scoring,
         "intent_scoring": intent_scoring,
         "total_scoring": total_scoring,

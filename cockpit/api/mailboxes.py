@@ -23,20 +23,23 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from cockpit.api.deps import get_current_user, get_store
+from cockpit.api.ratelimit import rate_limit
+from engine.storage import reply_monitor
 from cockpit.services.launch_checklist import mailbox_ready_for_campaign
 from engine.auth import CurrentUser
 from engine.auth.mailbox_models import Mailbox
+from engine.adapters.google_grant import dedicated_id, grant_summary, platform_client, prior_grant, record_consent, renewal_issue
 from engine.adapters.gmail_token_store import (
     authorized_user_info_from_credentials,
     gmail_credentials_are_sendable,
 )
 from engine.adapters.google_scopes import (
-    GOOGLE_MAILBOX_SCOPES,
+    CALENDAR_REQUIRED_SCOPES, GOOGLE_MAILBOX_SCOPES, has_calendar_scopes, has_campaign_scopes,
     relax_oauthlib_token_scope,
 )
 
@@ -44,6 +47,7 @@ router = APIRouter(prefix="/api/mailboxes", tags=["mailboxes"])
 log = logging.getLogger(__name__)
 
 _SCOPES = list(GOOGLE_MAILBOX_SCOPES)
+_GMAIL_ONLY = [s for s in _SCOPES if s not in CALENDAR_REQUIRED_SCOPES]
 
 _DEFAULT_LOCAL_REDIRECT = "http://127.0.0.1:8765/api/mailboxes/connect/callback"
 _OAUTH_ERROR_REDIRECT = "/app/operations/mailboxes"
@@ -84,11 +88,14 @@ def encode_mailbox_oauth_state(ctx: dict) -> str:
         "tenant_id": ctx.get("tenant_id"),
         "user_id": ctx.get("user_id"),
         "mailbox_id": ctx.get("mailbox_id"),
+        "gmail_only": bool(ctx.get("gmail_only")),
         "exp": int(time.time()) + _OAUTH_STATE_TTL_SEC,
         "nonce": secrets.token_urlsafe(8),
     }
     secret = (ctx.get("client_secret") or "").strip()
-    if secret and secret != env_secret:
+    if dedicated_id() and payload["client_id"] == dedicated_id() and secret == platform_client()[1]:
+        payload["mail_project"] = True
+    elif secret and secret != env_secret:
         payload["client_secret"] = secret
     else:
         payload["client_secret_from_env"] = True
@@ -120,7 +127,11 @@ def decode_mailbox_oauth_state(state: str | None) -> dict | None:
         return None
     if int(data.get("exp") or 0) < int(time.time()):
         return None
-    if data.get("client_secret_from_env"):
+    if data.get("mail_project"):
+        if not dedicated_id() or data.get("client_id") != dedicated_id():
+            return None
+        data["client_secret"] = platform_client()[1]
+    elif data.get("client_secret_from_env"):
         data["client_secret"] = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
     return data
 
@@ -160,7 +171,8 @@ def _mailbox_oauth_error_code(exc: BaseException) -> str:
     return "token_exchange_failed"
 
 
-def _google_flow(*, client_id: str, client_secret: str, redirect_uri: str, state: str | None = None):
+def _google_flow(*, client_id: str, client_secret: str, redirect_uri: str, state: str | None = None,
+                 gmail_only: bool = False):
     from google_auth_oauthlib.flow import Flow  # type: ignore
 
     config = {
@@ -171,7 +183,7 @@ def _google_flow(*, client_id: str, client_secret: str, redirect_uri: str, state
             "token_uri": "https://oauth2.googleapis.com/token",
         }
     }
-    kwargs: dict = {"scopes": _SCOPES, "redirect_uri": redirect_uri}
+    kwargs: dict = {"scopes": _GMAIL_ONLY if gmail_only else _SCOPES, "redirect_uri": redirect_uri}
     if state is not None:
         kwargs["state"] = state
     return Flow.from_client_config(config, **kwargs)
@@ -179,6 +191,8 @@ def _google_flow(*, client_id: str, client_secret: str, redirect_uri: str, state
 
 class ConnectStart(BaseModel):
     mailbox_id: str | None = None
+    # Older clients requested both. The dashboard explicitly chooses the smaller scope set by default.
+    gmail_only: StrictBool = False
     client_id: str | None = None
     client_secret: str | None = None
     redirect_uri: str | None = None
@@ -203,10 +217,9 @@ def _resolve_oauth_credentials(
     client_secret: str | None,
 ) -> tuple[str, str]:
     """Prefer body credentials (BYOC); otherwise platform Google OAuth env vars."""
-    resolved_id = (client_id or "").strip() or os.getenv("GOOGLE_CLIENT_ID", "").strip()
-    resolved_secret = (
-        (client_secret or "").strip() or os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
-    )
+    resolved_id, resolved_secret = (client_id or "").strip(), (client_secret or "").strip()
+    if not resolved_id and not resolved_secret:
+        resolved_id, resolved_secret = platform_client()
     if not resolved_id or not resolved_secret:
         raise HTTPException(
             400,
@@ -272,6 +285,8 @@ def _mailbox_to_dict(m: Mailbox) -> dict:
         "warmup_day": m.warmup_day, "reputation_score": m.reputation_score,
         "last_error": m.last_error,
         "has_refresh_token": bool(refresh),
+        "calendar_connected": has_calendar_scopes(creds.get("scopes")),
+        "grant": grant_summary(creds, m.oauth_client_id),
         "ready_for_campaign": mailbox_ready_for_campaign(m),
         "has_access_token": bool(token),
         "token_scope_count": len(creds.get("scopes") or []),
@@ -280,15 +295,56 @@ def _mailbox_to_dict(m: Mailbox) -> dict:
 
 @router.get("")
 def list_mailboxes(
+    response: Response,
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
 ):
-    rows = [
-        _mailbox_to_dict(m)
-        for m in store.list_mailboxes(current_user.tenant_id)
-        if m.status != "revoked"
-    ]
-    return rows
+    response.headers["Cache-Control"] = "no-store"
+    boxes = [m for m in store.list_mailboxes(current_user.tenant_id) if m.status != "revoked"]
+    status = reply_monitor.summaries(store, current_user, boxes)
+    return [{**_mailbox_to_dict(m), "monitor": status.get(m.id)} for m in boxes]
+
+
+class MonitorChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+
+
+class MonitorCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmed: StrictBool
+
+
+def _monitor_sender(store, user, mailbox_id, *, enabling=True):
+    mailbox = store.get_mailbox(mailbox_id)
+    owner = store.get_user(user.user_id)
+    if (not user.is_owner() or not owner or not owner.is_active or owner.role != "owner"
+            or owner.tenant_id != user.tenant_id or not mailbox or mailbox.tenant_id != user.tenant_id
+            or mailbox.user_id != user.user_id or mailbox.provider != "gmail" or mailbox.status == "revoked"):
+        raise HTTPException(404, "Select a Gmail account you own in this workspace.")
+    if enabling:
+        if not reply_monitor.heartbeat(store):
+            raise HTTPException(409, "Background checks aren’t running. Refresh or use a manual check.")
+        if not mailbox_ready_for_campaign(mailbox) or not (mailbox.credentials_json or {}).get("refresh_token"):
+            raise HTTPException(409, "Choose an active Gmail sender with ongoing access to read replies.")
+    return mailbox
+
+
+@router.post("/{mailbox_id}/monitor")
+def monitor(mailbox_id: str, body: MonitorChoice, user=Depends(get_current_user), store=Depends(get_store)):
+    sender = _monitor_sender(store, user, mailbox_id, enabling=body.enabled)
+    if not reply_monitor.set_enabled(store, sender, user, body.enabled):
+        raise HTTPException(409, "This mailbox changed. Refresh before trying again.")
+    return {"enabled": body.enabled}
+
+
+@router.post("/{mailbox_id}/monitor/check", status_code=202,
+             dependencies=[Depends(rate_limit("reply-monitor-check", limit=6, window_seconds=300))])
+def check_monitor(mailbox_id: str, body: MonitorCheck, user=Depends(get_current_user), store=Depends(get_store)):
+    sender = _monitor_sender(store, user, mailbox_id)
+    if not body.confirmed or not reply_monitor.request_check(store, sender, user):
+        raise HTTPException(409, "Enable checks and choose a sender with a replied test. Wait five minutes between checks.")
+    return {"state": "requested"}
 
 
 @router.post("/connect/start")
@@ -313,6 +369,8 @@ def connect_start(
                        and (m.user_id == current_user.user_id or (not m.user_id and current_user.is_owner()))), None)
         if not target:
             raise HTTPException(404, "Choose your own connected Gmail account to reconnect.")
+        if body.gmail_only and has_calendar_scopes((target.credentials_json or {}).get("scopes")):
+            raise HTTPException(409, "Calendar is already connected. Refresh and review both permissions.")
     elif len(active) >= limits.max_mailboxes:
         raise HTTPException(
             403,
@@ -324,6 +382,7 @@ def connect_start(
             client_id=client_id,
             client_secret=client_secret,
             redirect_uri=redirect_uri,
+            gmail_only=body.gmail_only,
         )
     except Exception as exc:  # pragma: no cover
         raise HTTPException(500, f"google-auth-oauthlib not installed: {exc}")
@@ -335,13 +394,13 @@ def connect_start(
         "tenant_id": current_user.tenant_id,
         "user_id": current_user.user_id,
         "mailbox_id": target.id if target else None,
+        "gmail_only": body.gmail_only,
     }
     state = encode_mailbox_oauth_state(pending_ctx)
 
-    # Session is a same-worker hint only. Callback must succeed from `state`.
-    pending = request.session.get("mailbox_oauth_pending", {})
-    pending[state] = pending_ctx
-    request.session["mailbox_oauth_pending"] = pending
+    # The existing cross-worker state already holds the reference to the
+    # configured client. No client credentials in the browser's session.
+    request.session.pop("mailbox_oauth_pending", None)
 
     auth_url, _ = flow.authorization_url(
         access_type="offline", prompt="consent", state=state,
@@ -383,8 +442,9 @@ def connect_callback(
             client_secret=client_secret,
             redirect_uri=redirect_uri,
             state=state,
+            gmail_only=bool(ctx.get("gmail_only")),
         )
-        flow.fetch_token(code=code)
+        exchange = flow.fetch_token(code=code)
         creds = flow.credentials
 
         email = (_discover_email(creds) or "").strip().lower()
@@ -395,17 +455,23 @@ def connect_callback(
         if target_id and (not existing or existing.id != target_id or existing.status == "revoked"
                           or existing.provider != "gmail" or existing.user_id not in (None, ctx["user_id"])):
             return _oauth_error_redirect("wrong_account")
-        existing_info = dict(existing.credentials_json or {}) if existing else None
+        existing_info = prior_grant(existing)
         info = authorized_user_info_from_credentials(
             creds,
             fallback_client_id=client_id,
             fallback_client_secret=client_secret,
             existing=existing_info,
         )
+        now = datetime.now(timezone.utc)
+        record_consent(info, existing_info, exchange, now=now)
+        if ctx.get("gmail_only") and not has_campaign_scopes(info.get("scopes")):
+            return _oauth_error_redirect("permissions_reduced")
+        issue = renewal_issue(info, existing_info)
+        if issue:
+            return _oauth_error_redirect(issue)
         sendable, _reason = gmail_credentials_are_sendable(info)
         if not sendable:
             return _oauth_error_redirect("missing_refresh_token")
-        now = datetime.now(timezone.utc)
         if existing and existing.status != "revoked":
             # Partial update. The operator may have paused it or sent mail during consent.
             if not store.renew_gmail(existing, user_id=ctx["user_id"], credentials_json=info,
@@ -467,8 +533,8 @@ def disconnect_mailbox(
     m = store.get_mailbox(mailbox_id)
     if not m or m.tenant_id != current_user.tenant_id:
         raise HTTPException(404, "Mailbox not found")
-    store.update_mailbox_credentials(mailbox_id, credentials_json={})
-    store.update_mailbox_status(mailbox_id, status="revoked", last_error="disconnected by user")
+    if not store.disconnect_mailbox(mailbox_id, current_user.tenant_id):
+        raise HTTPException(404, "Mailbox not found")
 
 
 @router.post("/{mailbox_id}/pause")

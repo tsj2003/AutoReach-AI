@@ -66,6 +66,7 @@ celery_app.conf.update(
         "engine.tick_engagement": {"queue": "engine"},
         "engine.poll_replies": {"queue": "engine"},
         "engine.schedule_reply_polls": {"queue": "engine"},
+        "engine.check_hiring_watches": {"queue": "maintenance"},
         "engine.intent_ingest_campaign": {"queue": "engine"},
         "engine.discover_campaign_people": {"queue": "engine"},
         "engine.tasks.dispatch_agent_task": {"queue": "standard-agents"},
@@ -81,6 +82,11 @@ celery_app.conf.update(
         },
         "schedule-reply-polls": {
             "task": "engine.schedule_reply_polls",
+            "schedule": 60.0,
+            "options": {"expires": 55},
+        },
+        "check-hiring-watches": {
+            "task": "engine.check_hiring_watches",
             "schedule": 60.0,
             "options": {"expires": 55},
         },
@@ -216,40 +222,63 @@ def _scheduled_sync_enabled() -> bool:
                for key in ("AUTOREACH_REPLY_SYNC_ENABLED", "AUTOREACH_RUNTIME_SMART_DISPATCH"))
 
 
+@celery_app.task(name="engine.check_hiring_watches")
+def check_hiring_watches():
+    from engine.signals.feature_flags import is_engine_paused
+    if is_engine_paused() or os.getenv("AUTOREACH_HIRING_WATCHES", "").strip().lower() not in {"true", "1", "on", "yes"}:
+        return {"state": "disabled"}
+    from cockpit.services.hiring_watches import run_one
+    db_url = os.getenv("DATABASE_URL") or os.getenv("AUTOREACH_DB", "sqlite:///autoreach_engine.db")
+    store, *_ = _worker_storage(db_url)
+    return run_one(store)
+
+
 @celery_app.task(name="engine.schedule_reply_polls")
 def schedule_reply_polls():
     """Only opt-in deployments queue background reads of connected Gmail threads."""
     from engine.signals.feature_flags import is_engine_paused
     if is_engine_paused() or not _scheduled_sync_enabled():
         return {"queued": 0, "skipped": "paused or automatic sync disabled"}
+    from engine.storage import reply_monitor
     _, store, *_ = _build_runtime()
+    store.set_kv(reply_monitor.HEARTBEAT, reply_monitor.now().isoformat())
     queued = 0
     for campaign_id, mailbox_id in store.claim_reply_polls(limit=5):
-        poll_replies.apply_async(args=(campaign_id,), kwargs={"mailbox_id": mailbox_id}, expires=240)
+        version = reply_monitor.generation(store, mailbox_id)
+        if not version:
+            continue
+        poll_replies.apply_async(args=(campaign_id,), kwargs={
+            "mailbox_id": mailbox_id, "monitor_version": version,
+        }, expires=240)
         queued += 1
-    return {"queued": queued}
+    return {"queued": queued, "test_thread": reply_monitor.verify_check(store)}
 
 
 @celery_app.task(name="engine.poll_replies", bind=True)
-def poll_replies(self, engagement_id: str, *, mailbox_id: str | None = None):
+def poll_replies(self, engagement_id: str, *, mailbox_id: str | None = None, monitor_version: str | None = None):
     """Run a Gmail reply-detection pass for an engagement."""
     from engine.llm import build_llm_client
     from engine.signals.feature_flags import is_engine_paused
     from engine.adapters.gmail_token_store import JsonFileTokenStore, gmail_credentials_are_sendable
     from engine.adapters.google_scopes import has_campaign_scopes
     from engine.services import GmailReplyDetector, TenantMailboxReplyDetector
+    from engine.storage import reply_monitor
 
     if is_engine_paused() or (mailbox_id and not _scheduled_sync_enabled()):
         return {"skipped": "paused or automatic sync disabled"}
     _, store, events, ledger = _build_runtime()
     if mailbox_id:
+        if not monitor_version or reply_monitor.generation(store, mailbox_id) != monitor_version:
+            return {"skipped": "no current permission"}
         mailbox = store.get_mailbox(mailbox_id)
         details = (mailbox.credentials_json or {}) if mailbox else {}
         campaign = store.get_engagement(engagement_id, tenant_id=mailbox.tenant_id) if mailbox else None
-        if (not campaign or campaign.status != "active" or mailbox.provider != "gmail"
-                or mailbox.status not in {"active", "warming"} or not has_campaign_scopes(details.get("scopes"))
-                or not gmail_credentials_are_sendable(details)[0]):
+        if not campaign or campaign.status != "active" or mailbox.provider != "gmail" or mailbox.status not in {"active", "warming"}:
             return {"skipped": "campaign or mailbox needs attention"}
+        if (not details.get("refresh_token") or not has_campaign_scopes(details.get("scopes"))
+                or not gmail_credentials_are_sendable(details)[0]):
+            reply_monitor.record_pass(store, mailbox_id, monitor_version, "reconnect")
+            return {"skipped": "reconnect required"}
     from engine.services import OperationsService
     ops = OperationsService(store=store, events=events)
 
@@ -259,12 +288,21 @@ def poll_replies(self, engagement_id: str, *, mailbox_id: str | None = None):
             events=events,
             ledger=ledger,
             ops=ops,
-            gemini=build_llm_client(),
+            gemini=None if mailbox_id else build_llm_client(),
         )
         if mailbox_id:
-            result = detector.poll(engagement_id, mailbox_id=mailbox_id, max_prospects=10)
+            try:
+                result = detector.poll(engagement_id, mailbox_id=mailbox_id, max_prospects=10,
+                                       monitor_version=monitor_version)
+            except Exception:
+                reply_monitor.record_pass(store, mailbox_id, monitor_version, "incomplete")
+                return {"errors": 1, "scanned": 0, "reads": 0}
+            outcome = ("reconnect" if result.token_invalid else "incomplete" if result.errors
+                       else "checked" if result.threads_read else "waiting")
+            reply_monitor.record_pass(store, mailbox_id, monitor_version, outcome, result.threads_read,
+                                      result.replies_recorded)
             return {"replies_recorded": result.replies_recorded, "scanned": result.prospects_scanned,
-                    "errors": len(result.errors), "token_invalid": result.token_invalid}
+                    "reads": result.threads_read, "errors": len(result.errors), "token_invalid": result.token_invalid}
         result = detector.poll(engagement_id)
         return {"replies_recorded": result.replies_recorded, "scanned": result.prospects_scanned}
 

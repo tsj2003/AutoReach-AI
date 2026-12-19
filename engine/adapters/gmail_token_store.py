@@ -288,6 +288,10 @@ def gmail_credentials_are_sendable(
 ) -> tuple[bool, str]:
     """True when a refresh_token exists or the access token is still valid."""
     payload = dict(info or {})
+    if payload.get("offline_grant"):
+        from engine.adapters.google_grant import grant_summary
+        if grant_summary(payload, now=now)["state"] in {"due", "reconnect"}:
+            return False, "Google access is due for renewal. Reconnect this Gmail account."
     if str(payload.get("refresh_token") or "").strip():
         return True, ""
     if _access_token_unexpired(payload, now=now):
@@ -299,6 +303,11 @@ def merge_gmail_token_payload(new_info: dict, existing_info: Optional[dict]) -> 
     """Keep the previous refresh_token when Google omits it on re-consent."""
     merged = dict(new_info or {})
     existing = dict(existing_info or {})
+    if merged.get("client_id") and existing.get("client_id") and merged["client_id"] != existing["client_id"]:
+        # A new Google project must issue its own offline authorization.
+        return merged
+    if existing.get("offline_grant"):
+        merged.setdefault("offline_grant", existing["offline_grant"])
     if not str(merged.get("refresh_token") or "").strip():
         prior = str(existing.get("refresh_token") or "").strip()
         if prior:

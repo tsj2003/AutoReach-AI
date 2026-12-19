@@ -619,15 +619,21 @@ def test_scheduled_reply_claims_rotate_only_among_active_campaigns(pilot):
     ids = sorted([campaign(pilot), campaign(pilot), campaign(pilot)])
     tid = store.get_engagement_tenant_id(ids[0])
     mid = uuid4().hex
-    store.save_mailbox(Mailbox(id=mid, tenant_id=tid, email_address="owner@example.test"))
+    from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES
+    owner = pilot.get("/api/auth/me").json()["user_id"]
+    store.save_mailbox(Mailbox(id=mid, tenant_id=tid, user_id=owner, email_address="owner@example.test",
+                                credentials_json={"refresh_token": "fixture", "scopes": GOOGLE_MAILBOX_SCOPES}))
     for cid in ids:
         upload(pilot, cid, 1)
         prospect, = store.list_prospects(cid)
         pilot.app.state.events.emit(Event(
             id=uuid4().hex, engagement_id=cid, kind=EventKind.EMAIL_SENT, prospect_id=prospect.id,
-            payload={"mailbox_id": mid, "gmail_thread_id": uuid4().hex},
+            payload={"mailbox_id": mid, "gmail_thread_id": uuid4().hex, "gmail_message_id": uuid4().hex},
         ))
     assert pilot.post(f"/api/campaigns/{ids[0]}/pause").is_success
+    assert not [pair for pair in store.claim_reply_polls() if pair[1] == mid]
+    store.set_kv("reply_worker_at", datetime.now(timezone.utc).isoformat())
+    assert pilot.post(f"/api/mailboxes/{mid}/monitor", json={"enabled": True}).status_code == 200
     claims = overlap(4, lambda: store.claim_reply_polls(limit=5))
     owned = [pair for batch in claims for pair in batch if pair[1] == mid]
     assert owned == [(ids[1], mid)]
@@ -805,3 +811,109 @@ def test_inbound_optout_receipt_and_event_are_one_transaction(pilot):
     assert store.reply_origin(saved.id)["mailbox_id"] == "a"
     assert store.address_suppressed(cid, person.email)
     assert store.get_prospect(person.id).status == "unsubscribed"
+
+
+@pytest.mark.parametrize("denied",[False, True])
+def test_background_reuses_refresh_and_stops_retrying_a_declined_grant(pilot, monkeypatch, denied):
+    from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES
+    from engine.auth.mailbox_models import Mailbox
+    from engine.services.reply_detector import TenantMailboxReplyDetector
+    from engine.storage import reply_monitor
+    from engine.services.operations import OperationsService
+    from google.auth.exceptions import RefreshError
+    from google.oauth2.credentials import Credentials
+
+    store, events = pilot.app.state.store, pilot.app.state.events
+    cid = campaign(pilot)
+    tid, mid = store.get_engagement_tenant_id(cid), uuid4().hex
+    owner = pilot.get("/api/auth/me").json()["user_id"]
+    now = datetime.now(timezone.utc)
+    grant = {"review_by": (now + timedelta(days=3)).isoformat(), "basis":"testing", "audience":"testing"}
+    store.save_mailbox(Mailbox(id=mid, tenant_id=tid, user_id=owner, email_address="owner@example.test",
+        oauth_client_id="abc", credentials_json={"token": "stale", "refresh_token":"fixture",
+            "client_id":"abc", "expiry": (now-timedelta(hours=1)).isoformat(),
+            "offline_grant":grant, "scopes":GOOGLE_MAILBOX_SCOPES}))
+    store.set_kv("reply_worker_at", now.isoformat())
+    assert pilot.post(f"/api/mailboxes/{mid}/monitor",json={"enabled":True}).status_code == 200
+    version = reply_monitor.generation(store,mid)
+    refreshed = []
+    def refresh(self, request):
+        refreshed.append(1)
+        if denied:
+            raise RefreshError("response", {"error":"invalid_grant"})
+        self.token = "cached"
+        self.expiry = (now + timedelta(minutes=45)).replace(tzinfo=None)
+    monkeypatch.setattr(Credentials, "refresh", refresh)
+    detector = TenantMailboxReplyDetector(store=store, events=events, ledger=None,
+        ops=OperationsService(store=store,events=events), gmail_build_factory=lambda mailbox: lambda creds: object())
+    for _ in range(2):
+        result = detector.poll(cid, mailbox_id=mid, monitor_version=version)
+        assert result.token_invalid is denied
+        assert result.threads_read == 0
+    assert len(refreshed) == 1
+    saved = store.get_mailbox(mid)
+    assert saved.status == "active" and saved.credentials_json["offline_grant"]["review_by"] == grant["review_by"]
+    view = next(r for r in pilot.get("/api/mailboxes").json() if r["id"] == mid)
+    assert view["ready_for_campaign"] is not denied
+    if denied:
+        assert view["grant"]["state"] == "reconnect"
+        assert store.renew_gmail(saved, user_id=owner, client_id="abc", client_secret="test-only",
+            credentials_json={"refresh_token": "renewed", "scopes": GOOGLE_MAILBOX_SCOPES})
+        assert version != reply_monitor.generation(store,mid)
+        assert next(r for r in pilot.get("/api/mailboxes").json() if r["id"] == mid)["ready_for_campaign"]
+    else:
+        assert saved.credentials_json["token"] == "cached"
+
+
+def test_worker_heartbeat_uses_only_data_queries_after_startup(pilot):
+    from sqlalchemy import event
+    from engine.storage import reply_monitor
+
+    store = pilot.app.state.store
+    sql = []
+    def track(db, cursor, statement, *rest):
+        sql.append(statement.lstrip().split()[0].upper())
+    event.listen(store._holder.engine, "before_cursor_execute", track)
+    try:
+        store.set_kv(reply_monitor.HEARTBEAT, reply_monitor.now().isoformat())
+        assert reply_monitor.heartbeat(store)
+        store.set_kv(reply_monitor.HEARTBEAT, reply_monitor.now().isoformat())
+        assert reply_monitor.heartbeat(store)
+    finally:
+        event.remove(store._holder.engine, "before_cursor_execute", track)
+    assert sql == ["INSERT", "SELECT", "INSERT", "SELECT"]
+
+
+def test_monitor_matches_the_background_candidates_and_ignores_partial_receipts(pilot):
+    from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES
+    from engine.auth.mailbox_models import Mailbox
+    from engine.core.types import Event
+    from dataclasses import replace
+
+    store, sink = pilot.app.state.store, pilot.app.state.events
+    cid, mid = campaign(pilot), uuid4().hex
+    owner = pilot.get("/api/auth/me").json()["user_id"]
+    tenant = store.get_engagement_tenant_id(cid)
+    store.save_mailbox(Mailbox(id=mid, tenant_id=tenant, user_id=owner, email_address="main@example.test",
+        credentials_json={"refresh_token":"fixture", "scopes":GOOGLE_MAILBOX_SCOPES}))
+    assert upload(pilot,cid,3).is_success
+    left, held, eligible = store.list_prospects(cid)
+    store.save_prospect(replace(held,status="delivery_review"))
+    store.set_kv("reply_worker_at", datetime.now(timezone.utc).isoformat())
+    assert pilot.post(f"/api/mailboxes/{mid}/monitor",json={"enabled":True}).is_success
+    def observe(person, thread, message):
+        sink.emit(Event(id=uuid4().hex, engagement_id=cid, kind=EventKind.EMAIL_SENT, prospect_id=person.id,
+            payload={"mailbox_id":mid,"gmail_thread_id":thread,"gmail_message_id":message}))
+    def count():
+        return next(m["monitor"]["threads"] for m in pilot.get("/api/mailboxes").json() if m["id"] == mid)
+    observe(left, "partial", "")
+    observe(held, "held", "receipt")
+    assert count() == 0
+    assert not [pair for pair in store.claim_reply_polls() if pair[1] == mid]
+    observe(eligible, "one", "sent")
+    observe(eligible, "one", "sent2")
+    assert count() == 1
+    assert (cid, mid) in store.claim_reply_polls()
+    auto = store.pollable_threads(cid,mid,after="",limit=10,monitored=True)
+    assert [(person.id, thread) for person,thread in auto] == [(eligible.id,"one")]
+    assert len(store.pollable_threads(cid,mid,after="",limit=10)) == 3

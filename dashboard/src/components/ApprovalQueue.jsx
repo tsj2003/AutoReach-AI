@@ -58,6 +58,8 @@ function Draft({ job, id, run, busy, canSend }) {
   return (
     <article className="card approval-draft">
       <p className="eyebrow">To {job.to_email || "Address unavailable"}</p>
+      {job.step > 1 && <p className="muted small">Follow-up {job.step - 1} · Check the conversation before you approve.</p>}
+      {job.send_hold && <p className="notice">On hold · {job.send_hold} Review the issue before approving again.</p>}
       {job.copy_quality_error && <p className="error">{job.copy_quality_error}</p>}
       {risk && risk.level === "block" && (
         <p className="notice">This draft has a high delivery risk. Review and revise it before sending.</p>

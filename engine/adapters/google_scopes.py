@@ -1,7 +1,7 @@
 """Shared Google OAuth scopes for Gmail + Calendar (Attainly / AutoReach).
 
-Mailbox connect and Calendar connect both request these scopes so a single
-Google account refresh token can send mail and create Calendar events.
+New dashboard mailbox connections can request the Gmail subset only.
+Calendar connect requests the combined set for sending and booking.
 Existing mailboxes that connected before Calendar scopes were added need a
 re-consent via POST /api/calendar/connect/start.
 """

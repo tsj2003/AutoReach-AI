@@ -11,6 +11,7 @@ export default function Layout() {
     { to: "/", label: "Overview" },
     { to: "/companies", label: "Find companies" },
     { to: "/campaigns", label: "Campaigns" },
+    { to: "/evidence", label: "Evidence" },
     { to: "/operations/mailboxes", label: "Mailboxes" },
     ...(["owner", "admin"].includes(user?.role) ? [{ to: "/operations", label: "Operations" }] : []),
     { to: "/billing", label: "Plan & usage" },

@@ -393,14 +393,19 @@ def test_opt_in_reply_sync_only_reads_the_target_mailbox_and_limits_pages(tmp_pa
     store, events, _ = open_storage(url)
     store.save_engagement(Engagement(id="c", customer_name="Team", offer="Help", icp_description="Test"),
                           tenant_id="t")
+    from engine.auth.models import CurrentUser, User
+    from engine.storage import reply_monitor
+    owner = CurrentUser("owner", "t", "owner@example.test", "owner", "pro")
+    store.save_user(User(owner.user_id, owner.tenant_id, owner.email, "fixture", role="owner"))
     for mid in ("target", "unused"):
-        store.save_mailbox(Mailbox(id=mid, tenant_id="t", email_address=f"{mid}@example.test",
+        store.save_mailbox(Mailbox(id=mid, tenant_id="t", user_id=owner.user_id, email_address=f"{mid}@example.test",
                                     credentials_json={"refresh_token": "fixture", "scopes": [GMAIL_SEND, GMAIL_READONLY]}))
     for i in range(12):
         store.save_prospect(Prospect(id=str(i), engagement_id="c", email=f"recipient{i}@example.test",
                                      status="contacted"))
         events.emit(Event(id=uuid4().hex, engagement_id="c", kind=EventKind.EMAIL_SENT, prospect_id=str(i),
-                          payload={"mailbox_id": "target", "gmail_thread_id": f"thread{i:02d}"}))
+                          payload={"mailbox_id": "target", "gmail_thread_id": f"thread{i:02d}",
+                                   "gmail_message_id": f"m{i}"}))
     requested = []
 
     class Gmail:
@@ -412,10 +417,15 @@ def test_opt_in_reply_sync_only_reads_the_target_mailbox_and_limits_pages(tmp_pa
 
         def get(self, **kw):
             requested.append(kw["id"])
+            self.tid = kw["id"]
             return self
 
         def execute(self):
-            return {"messages": []}
+            num = int(self.tid[-2:])
+            return {"id": self.tid, "messages": [{"id": f"m{num}", "payload": {"headers": [
+                {"name": "From", "value": "target@example.test"},
+                {"name": "To", "value": f"recipient{num}@example.test"},
+            ]}}]}
 
     def load(self):
         assert self.mailbox_id == "target"
@@ -431,6 +441,21 @@ def test_opt_in_reply_sync_only_reads_the_target_mailbox_and_limits_pages(tmp_pa
     assert "skipped" in poll_replies.run("c", mailbox_id="target")
     assert requested == []
     monkeypatch.setenv("AUTOREACH_ENGINE_PAUSED", "0")
-    assert poll_replies.run("c", mailbox_id="target")["scanned"] == 10
-    assert poll_replies.run("c", mailbox_id="target")["scanned"] == 2
+    assert schedule_reply_polls.run()["queued"] == 0
+    assert "skipped" in poll_replies.run("c", mailbox_id="target")
+    assert reply_monitor.set_enabled(store, store.get_mailbox("target"), owner, True)
+    tasks = []
+    monkeypatch.setattr(poll_replies, "apply_async", lambda **payload: tasks.append(payload))
+    assert schedule_reply_polls.run()["queued"] == 1
+    assert schedule_reply_polls.run()["queued"] == 0
+    assert len(tasks) == 1
+    assert tasks[0]["args"] == ("c",)
+    job = tasks[0]["kwargs"]
+    assert poll_replies.run("c", **job)["reads"] == 10
+    assert poll_replies.run("c", **job)["reads"] == 2
+    status = reply_monitor.summaries(store, owner, store.list_mailboxes("t"))["target"]
+    assert status["threads"] == 12 and status["reads"] == 2 and status["last_success"]
+    assert reply_monitor.set_enabled(store, store.get_mailbox("target"), owner, False)
+    assert reply_monitor.set_enabled(store, store.get_mailbox("target"), owner, True)
+    assert "skipped" in poll_replies.run("c", **job)
     assert requested == [f"thread{i:02d}" for i in range(12)]

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api/client.js";
 import { connectGoogle } from "../api/connectGoogle.js";
 import useResource from "../api/useResource.js";
+import GoogleConsent from "./GoogleConsent.jsx";
 
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
@@ -13,6 +14,7 @@ function Invite({ reply, run, busy }) {
   const account = useResource("/api/calendar/status");
   const calendar = account.data;
   const [selected, setSelected] = useState("");
+  const [consent, setConsent] = useState(false);
   const query = new URLSearchParams({ timezone, days: 7, max_slots: 8, slot_minutes: 30 });
   if (calendar?.mailbox_id) query.set("mailbox_id", calendar.mailbox_id);
   const availability = useResource(calendar?.connected ? `/api/calendar/freebusy?${query}` : null);
@@ -42,10 +44,16 @@ function Invite({ reply, run, busy }) {
   if (!calendar?.connected) return (
     <div className="input-panel">
       <p>Connect your calendar to review free times before inviting anyone. Save any edits before leaving the page.</p>
-      <button className="btn" disabled={busy} onClick={() => run("connect", async () => {
-        await connectGoogle("calendar");
-        return "Opening Google…";
-      })}>{calendar?.needs_reconsent ? "Reconnect" : "Connect"} Google Calendar</button>
+      <button className="btn" disabled={busy} onClick={() => setConsent(true)}>
+        {calendar?.needs_reconsent ? "Reconnect" : "Connect"} Google Calendar</button>
+      {consent && <GoogleConsent booking mailbox={{email_address: calendar?.email}}
+        onCancel={() => setConsent(false)} onProceed={() => {
+          setConsent(false);
+          run("connect", async () => {
+            await connectGoogle("calendar", calendar?.mailbox_id);
+            return "Opening Google…";
+          });
+        }} />}
     </div>
   );
   return (

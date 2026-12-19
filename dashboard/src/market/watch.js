@@ -1,4 +1,4 @@
-import { initialFilter } from "./data.js";
+import { initialFilter, roleLabels } from "./data.js";
 
 // Opt-in on this browser. Never include CSV results, coverage, contacts, job text,
 // personal notes or the unparsed search prompt in a comparison.
@@ -9,18 +9,19 @@ export const roles = ["All roles", "Sales", "Marketing", "Customer success", "So
 
 export function criteria(source, role, filters) {
   if (!["technology", "cordis", "hiring"].includes(source) || filters.coverage) return null;
-  const { terms, place, exclude, segment, small, window } = filters;
+  const { terms, place, exclude, segment, small, window, leadership = "" } = filters;
+  if (typeof leadership !== "string" || (leadership && (source !== "technology" || !Object.hasOwn(roleLabels, leadership)))) return null;
   if (![terms, place, exclude, segment].every((s) => typeof s === "string" && s.length <= 180)
       || typeof small !== "boolean" || (small && source !== "cordis")
       || !["", "30", "90", "soon"].includes(window) || (window === "soon" && source !== "cordis")
       || (window && source === "technology") || (source === "hiring" && !roles.includes(role))) return null;
   return { source, role: source === "hiring" ? role : roles[0],
-    filters: { ...initialFilter, terms, place, exclude, segment, small, window } };
+    filters: { ...initialFilter, terms, place, exclude, segment, small, window, leadership } };
 }
 
 export function label({ source, role, filters: f }) {
   return [{ technology: "Tech", cordis: "EU projects", hiring: "Hiring" }[source],
-    source === "hiring" && role, f.terms, f.place, f.small && "SMEs", f.segment,
+    source === "hiring" && role, f.terms, f.place, f.small && "SMEs", f.segment, roleLabels[f.leadership],
     f.window === "soon" ? "Starts in 90 days" : f.window && "Last " + f.window + " days",
     f.exclude && "Excluding " + f.exclude].filter(Boolean).join(" · ");
 }

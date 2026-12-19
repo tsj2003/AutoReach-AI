@@ -84,6 +84,7 @@ class SmartInboxRouter:
 
     async def get_next_available_mailbox(
         self, *, tenant_id: str, recipient_email: Optional[str] = None, sending_domain: str = "",
+        required_mailbox: Optional[str] = None,
     ):
         """Return a HEALTHY mailbox, preferring one whose ESP matches the recipient."""
 
@@ -97,6 +98,8 @@ class SmartInboxRouter:
             return None
 
         eligible = [mb for mb in mailboxes if self._is_eligible(mb)]
+        if required_mailbox:
+            eligible = [mb for mb in eligible if mb.id == required_mailbox]
         if sending_domain:
             eligible = [mb for mb in eligible
                         if mb.email_address.rpartition("@")[2].lower() == sending_domain.lower()]

@@ -61,9 +61,18 @@ class SmartRoutedEmailAdapter:
         preflight = (campaign.metadata or {}).get("deliverability_preflight") or {}
         if preflight and preflight.get("is_safe_to_send") is not True:
             return AdapterResultData.fail("Review the domain checks before sending.", policy_blocked=True)
-        mailbox = await router.get_next_available_mailbox(
-            tenant_id=tenant_id, recipient_email=recipient_email, sending_domain=preflight.get("domain") or "",
-        )
+        from engine.services.followup import FollowupHeld, prior_threads, verify_no_response
+        try:
+            market = (campaign.metadata or {}).get("market")
+            prior = prior_threads(self._store, job) if isinstance(market, dict) and market else None
+            mailbox = await router.get_next_available_mailbox(
+                tenant_id=tenant_id, recipient_email=recipient_email, sending_domain=preflight.get("domain") or "",
+                **({"required_mailbox": prior.mailbox_id} if prior else {}),
+            )
+            if prior:
+                verify_no_response(self._store, mailbox, prior)
+        except FollowupHeld as exc:
+            return AdapterResultData.fail(str(exc), policy_blocked=True)
         if mailbox is None:
             return AdapterResultData.fail("no healthy mailbox available for tenant", policy_blocked=True)
 

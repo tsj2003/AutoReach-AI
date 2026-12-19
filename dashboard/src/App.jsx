@@ -5,6 +5,7 @@ import Layout from "./components/Layout.jsx";
 import Login from "./pages/Login.jsx";
 import Signup from "./pages/Signup.jsx";
 import Landing from "./pages/Landing.jsx";
+import Privacy from "./pages/Privacy.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import Campaigns from "./pages/Campaigns.jsx";
 import Explore from "./pages/Explore.jsx";
@@ -15,6 +16,8 @@ import Billing from "./pages/Billing.jsx";
 import OperationsOnboarding from "./pages/OperationsOnboarding.jsx";
 import Operations from "./pages/Operations.jsx";
 import Mailboxes from "./pages/Mailboxes.jsx";
+import Evidence from "./evidence/Evidence.jsx";
+import Observe from "./evidence/Observe.jsx";
 
 const Market = lazy(() => import("./market/Market.jsx"));
 
@@ -64,11 +67,14 @@ export default function App() {
       <Route path="/login" element={<Login />} />
       <Route path="/signup" element={<Signup />} />
       <Route path="/landing" element={<Landing />} />
+      <Route path="/privacy" element={<Privacy />} />
+      <Route path="/observe" element={<Observe key={hash} />} />
       <Route path="/companies" element={<MarketBoundary>
         <Suspense fallback={<main className="center" role="status">Opening company search…</main>}><Market /></Suspense>
       </MarketBoundary>} />
       <Route path="/" element={<Protected><Layout /></Protected>}>
         <Route index element={<Dashboard />} />
+        <Route path="evidence" element={<Evidence />} />
         <Route path="explore" element={<Explore />} />
         <Route path="campaigns" element={<Campaigns />} />
         <Route path="campaigns/:id" element={<CampaignDetail />} />

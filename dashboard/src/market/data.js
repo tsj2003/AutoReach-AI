@@ -46,10 +46,33 @@ export function jobs(items) {
   }));
 }
 
+export const roleLabels = { any: "Any listed role", P169: "CEO", P112: "Founder", P488: "Chair" };
+
+export function technologyFilters(filters) {
+  const names = { ceo: "P169", ceos: "P169", founder: "P112", founders: "P112", chairperson: "P488",
+    chairpersons: "P488", chair: "P488", chairs: "P488" };
+  const parts = filters.terms.split(" ");
+  const leaders = [...new Set(parts.filter(p => Object.hasOwn(names, p)).map(p => names[p]))];
+  if (leaders.length > 1) throw new Error("Search one listed role at a time, or use Any listed role in Filters.");
+  if (!leaders.length) return filters;
+  return { ...filters, leadership: leaders[0], terms: parts.filter(p => !Object.hasOwn(names, p)).join(" ") };
+}
+
+function leaders(data, key) {
+  const names = new Map();
+  for (const [prop, id, name] of data.leadership?.claims?.[key] || []) {
+    if (!["P169", "P112", "P488"].includes(prop) || !/^Q\d+$/.test(id) || typeof name !== "string") continue;
+    if (!names.has(id)) names.set(id, {id, name, roles: []});
+    names.get(id).roles.push(prop);
+  }
+  return [...names.values()];
+}
+
 export function technology(data) {
   ensure(data?.format === 1 && Object.keys(data.companies || {}).length, "The technology directory is unavailable.");
   return Object.entries(data.companies).map(([key, [name, domain, countries, sectors, types]]) => prepare({
     key, name, domain, source: "technology", url: "https://www.wikidata.org/wiki/" + key,
+    leaders: leaders(data, key), rolesAsOf: data.leadership?.asOf,
     title: types.join(", "), topics: uniq([...sectors, ...types]), locations: countries.map((c) => region.of(c)),
   }));
 }
@@ -138,11 +161,19 @@ export function matchesFor(sheet, row) {
     [key] = choices;
     if (row.domain && !sheet.domains.has(row.domain) && sheet.domainByKey.has(key)) return [];
   }
-  return Array.from(sheet.contacts.get(key)?.values() || [], (c) => ({ ...c, held: sheet.stops.has(c.email) }));
+  return Array.from(sheet.contacts.get(key)?.values() || [], (c) => {
+    const contact = { ...c, held: sheet.stops.has(c.email) };
+    // Never infer identity from a company name or give a match permission to send.
+    if (!contact.held && c.name && row.domain && sheet.domainByKey.get(key) === row.domain) {
+      const people = row.leaders?.filter(p => lower(p.name) === lower(c.name));
+      if (people?.length === 1) contact.listed = people[0].roles.map(p => roleLabels[p]).join(", ");
+    }
+    return contact;
+  });
 }
 
 export const initialFilter = { terms: "", exclude: "", place: "", window: "", small: false,
-  segment: "", min: "", max: "", coverage: "", order: "evidence" };
+  segment: "", min: "", max: "", coverage: "", leadership: "", order: "evidence" };
 const places = {
   us: "United States", usa: "United States", uk: "United Kingdom", britain: "United Kingdom",
   uae: "United Arab Emirates", "united states of america": "United States",
@@ -241,6 +272,8 @@ export function search(rows, filters, now, sheet = null) {
   for (const row of rows) {
     if ((row.end && row.end < today) || (row.expires && row.expires * 1000 <= now)) continue;
     if (filters.place && !row.locations.includes(filters.place)) continue;
+    if (filters.leadership && !row.leaders?.some(p =>
+      filters.leadership === "any" || p.roles.includes(filters.leadership))) continue;
     if (filters.small && !row.small) continue;
     if (filters.min && (!row.size || row.size < Number(filters.min))) continue;
     if (filters.max && (!row.size || row.size > Number(filters.max))) continue;
@@ -304,6 +337,7 @@ export function selection({ row, segment }) {
 
 export const defaultDraft = {
   name: "", offer: "", audience: "", permission: "", budget: "",
+  followups: [],
   subject: "A question for {company}",
   message: "Hi {first_name},\n\n{icp_fact}\n\n{offer}\n\nWould a short example be useful?\n\nIf you’d prefer no more emails, please let me know.",
 };
@@ -333,7 +367,11 @@ export function payload(list, draft, stops, requestId) {
   const budget = Math.round(Number(draft.budget) * 100);
   ensure(Number.isSafeInteger(budget) && budget > 0 && budget <= 1e9, "Set a positive monthly tracking budget in USD.");
   ensure(!used.size || draft.permission.trim(), "Record the permission source for the contacts.");
+  const followups = (draft.followups || []).map(({ wait_days, subject, message }) => ({
+    wait_days: Number(wait_days), subject: subject.trim(), message: message.trim(),
+  }));
   return { accounts, name: draft.name.trim(), offer: draft.offer.trim(), audience: draft.audience.trim(),
     subject: draft.subject.trim(), message: draft.message.trim(), budget_cents: budget,
+    ...(followups.length ? { followups } : {}),
     permission_source: used.size ? optional(draft.permission) : null, request_id: requestId };
 }

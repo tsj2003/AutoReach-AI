@@ -2,7 +2,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
 from types import SimpleNamespace
 from uuid import uuid4
@@ -504,3 +504,234 @@ def test_gmail_line_wrap_does_not_forward_arbitrary_text_to_ai():
     assert example_only(EXAMPLE_REPLY + "\nOn Friday, 18 Dec at 10:00 AM Example\n<first@example.test> wrote:")
     assert not example_only(EXAMPLE_REPLY + "\nDo not book.")
     assert not example_only("Automatic reply\n" + EXAMPLE_REPLY)
+
+
+def test_monitor_requires_active_owner_and_observed_worker(lab, monkeypatch):
+    path = "/api/mailboxes/" + lab.sender.id + "/monitor"
+    # Opt-in needs a fresh scheduler heartbeat, not an environment flag alone.
+    lab.store.set_kv("reply_worker_at", "")  # The production heartbeat is shared across tenants.
+    assert lab.c.post(path, json={"enabled": True}).status_code == 409
+    assert lab.c.post(path, json={"enabled": "false"}).status_code == 422
+    lab.store.set_kv("reply_worker_at", datetime.now(timezone.utc).isoformat())
+    assert lab.c.post(path.replace(lab.sender.id, lab.other.id), json={"enabled": True}).status_code == 409
+    foreign = replace(lab.sender, id=uuid4().hex, user_id=uuid4().hex)
+    lab.store.save_mailbox(foreign)
+    assert lab.c.post(path.replace(lab.sender.id, foreign.id), json={"enabled": True}).status_code == 404
+    assert lab.c.post(path, json={"enabled": True}).json()["enabled"]
+    info = next(row for row in lab.c.get("/api/mailboxes").json() if row["id"] == lab.sender.id)
+    assert info["monitor"]["enabled"] and info["monitor"]["threads"] == 0
+    assert info["monitor"]["last_success"] is None and info["monitor"]["sender_owned"]
+    assert lab.c.post(path + "/check", json={"confirmed": True}).status_code == 409
+    lab.store.set_kv("reply_worker_at", "2000-01-01T00:00:00+00:00")
+    assert lab.c.post(path, json={"enabled": False}).json() == {"enabled": False}
+    assert lab.c.post(path, json={"enabled": True}).status_code == 409
+
+
+def test_testing_consent_clock_never_restarts_on_access_refresh(lab, monkeypatch):
+    monkeypatch.setenv("AUTOREACH_GOOGLE_AUDIENCE", "testing")
+    rows = lab.c.get("/api/mailboxes").json()
+    legacy = next(r for r in rows if r["id"] == lab.sender.id)
+    assert legacy["grant"]["audience"] == "testing"
+    assert legacy["grant"]["review_by"] is None  # Never infer consent from mailbox updated_at.
+    path = "/api/mailboxes/connect/"
+    flow = lab.c.post(path+"start", json={"mailbox_id": lab.sender.id})
+    creds = SimpleNamespace(token="short-lived", refresh_token="new-offline", scopes=GOOGLE_MAILBOX_SCOPES)
+    fake = SimpleNamespace(credentials=creds, fetch_token=lambda **kw: {})
+    monkeypatch.setattr("cockpit.api.mailboxes._google_flow", lambda **kw: fake)
+    monkeypatch.setattr("cockpit.api.mailboxes._discover_email", lambda creds: lab.sender.email_address)
+    r = lab.c.get(path+"callback", params={"code": "sample", "state": flow.json()["state"]}, follow_redirects=False)
+    assert "connected=1" in r.headers["location"]
+    def grant():
+        return next(row for row in lab.c.get("/api/mailboxes").json() if row["id"] == lab.sender.id)["grant"]
+    first = grant()
+    assert first["basis"] == "testing"
+    assert (datetime.fromisoformat(first["review_by"]) - datetime.fromisoformat(first["granted_at"])).days == 7
+    from engine.adapters.db_token_store import DbTokenStore
+    DbTokenStore(store=lab.store, mailbox_id=lab.sender.id).save(creds)
+    monkeypatch.setenv("AUTOREACH_GOOGLE_AUDIENCE", "production")
+    assert grant() == first
+    assert "new-offline" not in lab.c.get("/api/mailboxes").text
+
+
+@pytest.mark.parametrize("scenario", ["matched", "wrong-thread", "missing-reply", "paused", "off"])
+def test_monitor_readback_is_one_worker_pass_over_only_two_known_ids(lab, google, monkeypatch, scenario):
+    from engine.storage import reply_monitor
+    from engine.worker.celery_app import schedule_reply_polls
+    import importlib
+    worker = importlib.import_module("engine.worker.celery_app")
+    monkeypatch.setenv("AUTOREACH_REPLY_SYNC_ENABLED", "1")
+    monkeypatch.setattr(worker, "_build_runtime", lambda: (None, lab.store, None, None))
+    path = _send(lab)
+    google.set_reply()
+    before = lab.c.post(path+"/reply", json={}).json()["check"]
+    assert before["replied"]
+    seen = []
+
+    def read(**params):
+        seen.append(params)
+        ids = [{"id": "out"}] if scenario == "missing-reply" else [{"id": "out"}, {"id": "in"}]
+        return _Request(lambda: {"id": "different" if scenario == "wrong-thread" else "one-thread", "messages": ids})
+
+    google.threads = lambda: SimpleNamespace(get=read)
+    control = "/api/mailboxes/" + lab.sender.id + "/monitor"
+    assert not reply_monitor.generation(lab.store, lab.other.id)
+    assert schedule_reply_polls.run()["test_thread"] == "idle"
+    assert lab.c.post(control, json={"enabled": True}).is_success
+    assert lab.c.post(control+"/check", json={"confirmed": True, "thread_id": "arbitrary"}).status_code == 422
+    assert lab.c.post(control+"/check", json={"confirmed": True}).status_code == 202
+    assert lab.c.post(control+"/check", json={"confirmed": True}).status_code == 409
+    if scenario == "paused":
+        assert lab.c.post("/api/mailboxes/"+lab.sender.id+"/pause").is_success
+    if scenario == "off":
+        assert lab.c.post(control, json={"enabled": False}).is_success
+    outcome = schedule_reply_polls.run()
+    assert outcome["queued"] == 0
+    assert schedule_reply_polls.run()["test_thread"] == "idle"
+    listing = next(r for r in lab.c.get("/api/mailboxes").json() if r["id"] == lab.sender.id)
+    status = listing["monitor"]
+    if scenario in ("paused", "off"):
+        assert seen == [] and not status["enabled"]
+    else:
+        assert seen == [dict(userId="me", id="one-thread", format="minimal", fields="id,messages(id)")]
+        expected = "matched" if scenario == "matched" else "unverified"
+        assert outcome["test_thread"] == status["proof_state"] == expected
+        assert not status["last_success"] and status["proof_at"] and "one-thread" not in str(listing)
+    assert len(google.sent) == 1 and google.read == ["in"] and not google.inserts
+    assert lab.c.get(PATH).json()["check"] == before
+    assert lab.store.get_mailbox(lab.other.id).status == "paused"
+
+
+def test_grant_uses_shorter_provider_expiry_and_never_reuses_another_client(monkeypatch):
+    from datetime import timedelta
+    from engine.adapters.google_grant import record_consent, grant_summary
+    from engine.adapters.gmail_token_store import merge_gmail_token_payload, gmail_credentials_are_sendable
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "one")
+    monkeypatch.setenv("AUTOREACH_GOOGLE_AUDIENCE", "testing")
+    now = datetime.now(timezone.utc)
+    info = {"client_id": "one", "refresh_token": "fixture"}
+    record_consent(info, None, {"refresh_token_expires_in": "1800"}, now=now)
+    assert grant_summary(info, now=now)["basis"] == "provider"
+    assert gmail_credentials_are_sendable(info, now=now)[0]
+    assert not gmail_credentials_are_sendable(info, now=now + timedelta(minutes=31))[0]
+    assert not merge_gmail_token_payload({"client_id": "new"}, info).get("refresh_token")
+    prior = dict(info)
+    record_consent(info, prior, {}, now=now + timedelta(days=1))
+    assert prior == info
+    custom = {"client_id": "another", "refresh_token": "other"}
+    record_consent(custom, None, {}, now=now)
+    assert grant_summary(custom)["audience"] == "unknown" and not grant_summary(custom)["review_by"]
+
+
+@pytest.mark.parametrize("flow_type", ["mailboxes", "calendar"])
+@pytest.mark.parametrize("exchange", ["new", "missing", "partial", "changed"])
+def test_project_move_requires_fresh_complete_matching_consent(lab, monkeypatch, flow_type, exchange):
+    from urllib.parse import parse_qs, urlparse
+    path = "/api/" + flow_type + "/connect/"
+    monkeypatch.setenv("AUTOREACH_GOOGLE_AUDIENCE", "testing")
+    monkeypatch.setenv("AUTOREACH_GOOGLE_MAIL_CLIENT_ID", "separate.example.test")
+    assert lab.c.post(path+"start", json={"mailbox_id": lab.sender.id}).status_code == 400
+    monkeypatch.setenv("AUTOREACH_GOOGLE_MAIL_CLIENT_SECRET", "separate-test-fixture")
+    monkeypatch.setenv("AUTOREACH_GOOGLE_MAIL_AUDIENCE", "production")
+    old = lab.store.get_mailbox(lab.sender.id)
+    def status():
+        return next(row["grant"] for row in lab.c.get("/api/mailboxes").json() if row["id"] == lab.sender.id)
+    assert status()["switch_available"] and status()["next_audience"] == "production"
+    begin = lab.c.post(path+"start", json={"mailbox_id": lab.sender.id})
+    assert begin.status_code == 200
+    grant = parse_qs(urlparse(begin.json()["authorization_url"]).query)
+    assert grant["client_id"] == ["separate.example.test"]
+    assert grant["access_type"] == ["offline"]
+    assert "separate-test-fixture" not in begin.text
+    assert "separate.example.test" not in lab.c.get("/api/auth/social-config").text
+    fake = SimpleNamespace(credentials=SimpleNamespace(
+        token="test-access", refresh_token=None if exchange == "missing" else "new-consent",
+        granted_scopes=GOOGLE_MAILBOX_SCOPES if exchange != "partial" else [GOOGLE_MAILBOX_SCOPES[0]],
+        scopes=GOOGLE_MAILBOX_SCOPES, expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+    ), fetch_token=lambda **kw: {})
+    monkeypatch.setattr("google_auth_oauthlib.flow.Flow.from_client_config", lambda *a, **kw: fake)
+    monkeypatch.setattr("cockpit.api." + flow_type + "._discover_email", lambda *a: lab.sender.email_address)
+    if exchange == "changed":
+        monkeypatch.setenv("AUTOREACH_GOOGLE_MAIL_CLIENT_ID", "future.example.test")
+    r = lab.c.get(path+"callback", params={"code": "test", "state": begin.json()["state"]}, follow_redirects=False)
+    saved = lab.store.get_mailbox(lab.sender.id)
+    assert saved.status == old.status and lab.store.get_mailbox(lab.other.id).status == "paused"
+    if exchange == "new":
+        assert r.status_code == (303 if flow_type == "mailboxes" else 200)
+        assert saved.oauth_client_id == "separate.example.test"
+        assert saved.credentials_json["refresh_token"] == "new-consent"
+        assert not status()["switch_available"] and status()["audience"] == "production"
+        assert status()["review_by"] is None
+    else:
+        if flow_type == "mailboxes":
+            assert "error=" in r.headers["location"]
+        else:
+            assert r.status_code in (400, 409)
+        assert saved.credentials_json == old.credentials_json
+        assert saved.oauth_client_id == old.oauth_client_id
+
+
+@pytest.mark.parametrize("scenario", ["same", "different", "error", "pause", "disconnect"])
+def test_refresh_finishing_after_reconsent_cannot_replace_or_revoke_it(lab, monkeypatch, scenario):
+    from engine.adapters.db_token_store import DbTokenStore
+    from engine.adapters.gmail_token_store import TokenInvalid
+    from google.auth.exceptions import RefreshError
+
+    original = lab.sender
+    fresh = {"token": "current", "refresh_token": "fresh-consent", "scopes": list(GOOGLE_MAILBOX_SCOPES)}
+    def refresh(_):
+        if scenario == "pause":
+            lab.store.update_mailbox_status(original.id, status="paused")
+        elif scenario == "disconnect":
+            assert lab.c.delete("/api/mailboxes/" + original.id).status_code == 204
+        else:
+            assert lab.store.renew_gmail(original, user_id=lab.user, credentials_json=fresh,
+                client_id="new-app" if scenario == "different" else original.oauth_client_id, client_secret="fixture")
+            if scenario == "error":
+                raise RefreshError("old connection can no longer be used")
+    stale = SimpleNamespace(token="old", expired=True, refresh_token="test-only", refresh=refresh,
+                            client_id=original.oauth_client_id, scopes=GOOGLE_MAILBOX_SCOPES)
+    monkeypatch.setattr("engine.adapters.db_token_store.build_google_credentials", lambda *a, **kw: stale)
+    tokens = DbTokenStore(store=lab.store, mailbox_id=original.id)
+    if scenario == "pause":
+        tokens.load()
+        assert lab.store.get_mailbox(original.id).status == "paused"
+        return
+    with pytest.raises(TokenInvalid):
+        tokens.load()
+    tokens.mark_invalid("stale")
+    current = lab.store.get_mailbox(original.id)
+    if scenario == "disconnect":
+        assert current.status == "revoked" and not current.credentials_json
+    else:
+        assert current.credentials_json == fresh and current.status == "active" and not current.last_error
+
+
+def test_gmail_only_consent_is_explicit_and_preserves_calendar_when_renewing(lab, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+    from cockpit.api.mailboxes import decode_mailbox_oauth_state
+    path = "/api/mailboxes/connect/"
+    def begin(gmail_only):
+        return lab.c.post(path+"start", json={"mailbox_id": lab.sender.id, "gmail_only": gmail_only})
+    assert begin(True).status_code == 409
+    assert begin("false").status_code == 422
+    assert begin(False).status_code == 200
+    gmail = [s for s in GOOGLE_MAILBOX_SCOPES if "calendar" not in s]
+    lab.store.save_mailbox(replace(lab.sender, credentials_json={"scopes": gmail, "refresh_token": "previous"}))
+    snapshot = next(m for m in lab.c.get("/api/mailboxes").json() if m["id"] == lab.sender.id)
+    assert snapshot["calendar_connected"] is False
+    data = begin(True).json()
+    scopes = parse_qs(urlparse(data["authorization_url"]).query)["scope"][0].split()
+    assert set(scopes) == set(gmail)
+    assert decode_mailbox_oauth_state(data["state"])["gmail_only"] is True
+    requested = []
+    def exchange(*args, **kw):
+        requested.append(kw["scopes"])
+        return SimpleNamespace(credentials=SimpleNamespace(
+            token="test-access", refresh_token="new-offline", granted_scopes=gmail, scopes=gmail,
+        ), fetch_token=lambda **kw: {})
+    monkeypatch.setattr("google_auth_oauthlib.flow.Flow.from_client_config", exchange)
+    monkeypatch.setattr("cockpit.api.mailboxes._discover_email", lambda creds: lab.sender.email_address)
+    response = lab.c.get(path+"callback", params={"code":"sample","state":data["state"]}, follow_redirects=False)
+    assert "connected=1" in response.headers["location"] and requested == [gmail]
+    assert lab.store.get_mailbox(lab.sender.id).credentials_json["refresh_token"] == "new-offline"
+    assert lab.store.get_mailbox(lab.other.id).status == "paused"

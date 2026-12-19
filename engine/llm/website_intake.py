@@ -325,6 +325,7 @@ def analyze_website(
     *,
     client: GeminiClient | None = None,
     crawl_company: bool = False,
+    evidence_only: bool = False,
     page_html: str | None = None,
     product_blurb: str = "",
     extra_bodies: dict[str, str] | None = None,
@@ -344,7 +345,8 @@ def analyze_website(
         fetch_extras=page_html is None,
     )
     inferred = infer_icp_from_evidence(evidence)
-    client = client or build_llm_client()
+    if not evidence_only:
+        client = client or build_llm_client()
 
     detected_techs: list[dict[str, Any]] = []
     hiring_sig: dict[str, Any] = {}
@@ -366,7 +368,7 @@ def analyze_website(
     # we do not invent a SaaS ICP (client shows the Cloudflare/login empty form).
     login_wall = evidence.is_login_gated and evidence.richness in {"thin", "empty"}
     use_llm = bool(
-        getattr(client, "has_api_key", False)
+        not evidence_only and getattr(client, "has_api_key", False)
         and (
             evidence.product_blurb.strip()
             or evidence.richness == "rich"

@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from cockpit.api.deps import get_current_user, get_ops, get_store
 from engine.adapters.gmail_token_store import authorized_user_info_from_credentials, gmail_credentials_are_sendable
+from engine.adapters.google_grant import platform_client, prior_grant, record_consent, renewal_issue
 from engine.adapters.google_scopes import (
     GOOGLE_MAILBOX_SCOPES,
     has_calendar_scopes,
@@ -91,10 +92,9 @@ def _resolve_oauth_credentials(
     client_id: str | None,
     client_secret: str | None,
 ) -> tuple[str, str]:
-    resolved_id = (client_id or "").strip() or os.getenv("GOOGLE_CLIENT_ID", "").strip()
-    resolved_secret = (
-        (client_secret or "").strip() or os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
-    )
+    resolved_id, resolved_secret = (client_id or "").strip(), (client_secret or "").strip()
+    if not resolved_id and not resolved_secret:
+        resolved_id, resolved_secret = platform_client()
     if not resolved_id or not resolved_secret:
         raise HTTPException(
             400,
@@ -207,9 +207,11 @@ def connect_start(
     )
     state = secrets.token_urlsafe(24)
     pending = request.session.get("calendar_oauth_pending", {})
+    from engine.security.secrets import encrypt_text
     pending[state] = {
         "client_id": client_id,
-        "client_secret": client_secret,
+        "client_ref": "platform" if (client_id, client_secret) == platform_client() else "custom",
+        "custom_secret": None if (client_id, client_secret) == platform_client() else encrypt_text(client_secret),
         "redirect_uri": redirect_uri,
         "tenant_id": current_user.tenant_id,
         "user_id": current_user.user_id,
@@ -245,6 +247,15 @@ def connect_callback(
     ctx = pending.get(state) if state else None
     if not ctx or not code:
         raise HTTPException(400, "Invalid or expired OAuth state")
+    ctx = dict(ctx)
+    if ctx.get("client_ref") == "platform":
+        client_id, secret = platform_client()
+        if client_id != ctx["client_id"] or not secret:
+            raise HTTPException(409, "Google connection settings changed. Start again.")
+        ctx["client_secret"] = secret
+    elif ctx.get("client_ref") == "custom":
+        from engine.security.secrets import decrypt_text
+        ctx["client_secret"] = decrypt_text(ctx.get("custom_secret"))
 
     from google_auth_oauthlib.flow import Flow  # type: ignore
 
@@ -269,7 +280,7 @@ def connect_callback(
     # google-auth-oauthlib may raise ScopeChangeError when scopes expand; allow it.
     relax_oauthlib_token_scope()
     try:
-        flow.fetch_token(code=code)
+        exchange = flow.fetch_token(code=code)
         creds = flow.credentials
     except Exception as exc:
         raise HTTPException(502, "Google did not complete Calendar authorization. Reconnect and try again.") from exc
@@ -291,13 +302,16 @@ def connect_callback(
         )
     if existing and (existing.provider != "gmail" or existing.status != "active"):
         raise HTTPException(409, "Choose an active Gmail mailbox. Calendar cannot resume a paused mailbox.")
-    existing_info = dict(existing.credentials_json or {}) if existing else None
+    existing_info = prior_grant(existing)
     info = authorized_user_info_from_credentials(
         creds,
         fallback_client_id=ctx["client_id"],
         fallback_client_secret=ctx["client_secret"],
         existing=existing_info,
     )
+    record_consent(info, existing_info, exchange, now=datetime.now(timezone.utc))
+    if renewal_issue(info, existing_info):
+        raise HTTPException(400, "Reconnect with ongoing access and all previous permissions. No changes saved.")
     if not has_calendar_scopes(info.get("scopes")):
         raise HTTPException(400, "Calendar access requires both events and availability. Reconnect and grant both.")
 
@@ -305,18 +319,17 @@ def connect_callback(
         raise HTTPException(400, "Reconnect Gmail with the permissions needed to send and read replies.")
 
     now = datetime.now(timezone.utc)
-    account = existing or Mailbox(
-        id=_new_id("mbx"), tenant_id=ctx["tenant_id"], user_id=ctx["user_id"],
-        provider="gmail", email_address=email, display_name=email, created_at=now,
-    )
-    store.save_mailbox(replace(
-        account,
-        credentials_json=dict(info),
-        oauth_client_id=ctx["client_id"],
-        oauth_client_secret=ctx["client_secret"],
-        last_error=None,
-        updated_at=now,
-    ))
+    if existing:
+        if not store.renew_gmail(existing, user_id=ctx["user_id"], credentials_json=info,
+                                 client_id=ctx["client_id"], client_secret=ctx["client_secret"]):
+            raise HTTPException(409, "Choose your own Gmail connection. No changes saved.")
+    else:
+        store.save_mailbox(Mailbox(
+            id=_new_id("mbx"), tenant_id=ctx["tenant_id"], user_id=ctx["user_id"],
+            provider="gmail", email_address=email, display_name=email, created_at=now,
+            credentials_json=dict(info), oauth_client_id=ctx["client_id"],
+            oauth_client_secret=ctx["client_secret"], last_error=None, updated_at=now,
+        ))
 
     pending.pop(state, None)
     request.session["calendar_oauth_pending"] = pending

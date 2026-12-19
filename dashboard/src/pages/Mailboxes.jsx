@@ -1,12 +1,16 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, getTenantId } from "../api/client.js";
 import { connectGoogle } from "../api/connectGoogle.js";
 import useResource from "../api/useResource.js";
 import { useAuth } from "../contexts/AuthContext.jsx";
 import MailboxCheck from "../components/MailboxCheck.jsx";
+import GoogleConsent from "../components/GoogleConsent.jsx";
+import ReplyMonitor, { GrantNotice } from "../components/ReplyMonitor.jsx";
 
 function callbackError(code) {
+  if (code === "missing_refresh_token") return "Google didn’t return ongoing access. Your existing connection is unchanged. Reconnect and grant offline access.";
+  if (code === "permissions_reduced") return "Some earlier permissions were missing. Your existing connection is unchanged. Choose the same account and allow the requested permissions.";
   if (code === "wrong_account") return "Choose the same Google account you selected in Mailboxes. No connection was changed.";
   if (code === "access_denied") return "Google access was declined or blocked. Check your account permissions and try again.";
   if (code === "invalid_or_expired_state") return "The connection expired. Start again in this browser.";
@@ -56,6 +60,7 @@ export default function Mailboxes() {
   const mail = useResource("/api/mailboxes");
   const [busy, setBusy] = useState("");
   const [access, setAccess] = useState(null);
+  const [consent, setConsent] = useState(null);
   const code = params.get("error") || params.get("oauth_error");
   const [error, setError] = useState(() => code ? callbackError(code) : "");
   const [notice, setNotice] = useState(() => {
@@ -64,6 +69,13 @@ export default function Mailboxes() {
     return "Back from Google. Review the saved permissions for this account.";
   });
   const rows = mail.data || [];
+  const awaitingWorker = rows.some((m) => ["requested", "checking"].includes(m.monitor?.proof_state));
+  const monitoring = rows.some((m) => Boolean(m.monitor?.sender_owned));
+  useEffect(() => {
+    if (!monitoring || mail.loading || busy) return;
+    const timer = window.setTimeout(mail.refresh, awaitingWorker ? 10000 : 60000);
+    return () => window.clearTimeout(timer);
+  }, [monitoring, mail.loading, busy, mail.refresh, awaitingWorker]);
   const showCheck = user?.role === "owner" && rows.length > 0;
   const check = useResource(showCheck ? "/api/mailbox-check" : null);
   const disabled = Boolean(busy) || mail.loading;
@@ -107,14 +119,16 @@ export default function Mailboxes() {
     }
   }
 
-  function connect(mailboxId) {
+  function connect(includeCalendar) {
+    const mailboxId = consent?.id;
+    setConsent(null);
     run("connect", async () => {
       try {
         const key = `review:${getTenantId()}`;
         if (back) sessionStorage.setItem(key, JSON.stringify({ id: back, expires: Date.now() + 20 * 60000 }));
         else sessionStorage.removeItem(key);
       } catch { /* Connection also works without session storage. */ }
-      await connectGoogle("mailboxes", mailboxId);
+      await connectGoogle("mailboxes", mailboxId, includeCalendar);
       return "Opening Google…";
     });
   }
@@ -146,11 +160,12 @@ export default function Mailboxes() {
         </div>
         <div className="actions">
           <button className="btn" onClick={refresh} disabled={disabled}>{mail.loading ? "Checking…" : "Refresh"}</button>
-          <button className="btn primary" disabled={disabled} onClick={() => connect()}>
+          <button className="btn primary" disabled={disabled} onClick={() => setConsent({})}>
             {busy === "connect" ? "Connecting…" : "Connect Gmail"}
           </button>
         </div>
       </div>
+      {consent && <GoogleConsent mailbox={consent} onCancel={() => setConsent(null)} onProceed={connect} />}
       {(error || mail.error) && <p className="error" role="alert">{error || mail.error}</p>}
       {notice && <p className="notice" role="status">{notice}</p>}
       {mail.data?.length === 0 && (
@@ -162,6 +177,8 @@ export default function Mailboxes() {
       )}
       {showCheck && <MailboxCheck resource={check} rows={rows} disabled={disabled || Boolean(mail.error)}
         setBusy={setBusy} refresh={refresh} />}
+      {showCheck && <p className="small muted">A mailbox test checks one conversation. For a wider check,
+        {" "}<Link to="/evidence?view=placement">set up an inbox placement panel</Link>.</p>}
       {rows.map((m) => (
         <article className="card mailbox" key={m.id}>
           <div className="section-head">
@@ -171,6 +188,8 @@ export default function Mailboxes() {
             </span>
           </div>
           <p>{m.provider} · {m.status} · {m.emails_sent_today ?? "—"} of {m.max_emails_per_day ?? "—"} sent today</p>
+          {m.provider === "gmail" && m.status !== "paused" && <GrantNotice grant={m.grant} />}
+          <ReplyMonitor mailbox={m} run={run} disabled={disabled || Boolean(mail.error)} />
           {!m.ready_for_campaign && m.status !== "paused" && (
             <p className="notice">Reconnect this account and grant permission to send messages and read replies.</p>
           )}
@@ -188,7 +207,7 @@ export default function Mailboxes() {
           )}
           <div className="actions">
             {m.provider === "gmail" && (
-              <button className="btn" disabled={disabled} onClick={() => connect(m.id)}
+              <button className="btn" disabled={disabled} onClick={() => setConsent(m)}
                 aria-label={`Reconnect Gmail for ${m.email_address}`}>Reconnect Gmail</button>
             )}
             {["paused", "active"].includes(m.status) && (
@@ -198,6 +217,7 @@ export default function Mailboxes() {
           </div>
         </article>
       ))}
+      <p className="small muted"><Link to="/privacy">Google access, retention and removal</Link></p>
     </div>
   );
 }

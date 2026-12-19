@@ -408,3 +408,45 @@ blockquote.message-copy { border-left: 3px solid #ff9157; padding: 8px 16px; bac
     scroll-behavior: auto !important;
   }
 }
+
+
+.reply-monitor { margin: 16px 0; padding: 16px; border-radius: 12px; background: #f8f7f3; color: #2b2b29; font-size: 14px; overflow-wrap: anywhere; }
+.reply-monitor .section-head, .monitor-proof, .monitor-stats { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+.reply-monitor .section-head { margin: 0; }
+.reply-monitor p { max-width: 80ch; line-height: 1.5; margin: 8px 0; }
+.reply-monitor .btn { background: white; min-height: 40px; white-space: normal; }
+.monitor-proof { justify-content: space-between; border-top: 1px solid #dedbd4; margin-top: 14px; padding-top: 12px; }
+.monitor-proof > div { flex: 1 1 24rem; min-width: 0; }
+.monitor-stats { color: #555651; font-size: 13px; }
+.monitor-proof .check-pass { color: #15603c; }
+.mailbox .notice a { text-decoration: underline; text-underline-offset: 2px; }
+
+
+.google-consent {
+  border: 1px solid var(--line); padding: 0; width: min(590px,calc(100% - 24px));
+  max-height: min(90dvh,820px); color: var(--ink); background: #fff; border-radius: 18px;
+  box-shadow: 0 20px 80px rgba(24,33,40,.18); margin: auto; overflow: auto;
+}
+.google-consent[open] { display: flex; flex-direction: column; }
+.google-consent::backdrop { background: rgba(11,22,29,.56); }
+.google-content { overflow-y: auto; padding: 24px; display: grid; gap: 14px; overflow-wrap: anywhere; }
+.google-content p, .google-content h2 { margin: 0; }
+.google-content p { line-height: 1.52; }
+.google-content h2 { margin-bottom: 8px; }
+.google-content .google-option { display: flex; align-items: center; gap: 12px; font-weight: 700; }
+.google-option input { width: 20px; height: 20px; flex: none; }
+.google-buttons { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end; padding: 16px 24px; border-top: 1px solid var(--line); }
+@media(max-width: 480px) {
+  .google-content { padding: 16px; }
+  .google-buttons { padding: 12px; gap: 6px; }
+  .google-buttons .btn { padding-inline: 10px; min-height: 44px; }
+}
+
+
+.data-use { margin-inline: auto; width: min(100% - 32px,720px); padding: 36px 0 64px; display: grid; gap: 30px; overflow-wrap: anywhere; }
+.data-use p, .data-use li { line-height: 1.65; }
+.data-use :is(h1,h2,p,ol) { margin: 0; }
+.data-use :is(header,section,form) { display: grid; gap: 14px; min-width: 0; }
+.data-use .google-option { display: flex; align-items: flex-start; gap: 10px; }
+.data-use a:not(.btn) { text-decoration: underline; text-underline-offset: 3px; }
+.public-foot { flex-wrap: wrap; gap: 14px; }

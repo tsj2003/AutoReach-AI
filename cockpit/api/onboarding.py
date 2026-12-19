@@ -24,6 +24,7 @@ router = APIRouter(prefix="/api/onboarding", tags=["onboarding"])
 class AnalyzeWebsiteRequest(BaseModel):
     url: str = ""
     crawl_live: bool = False
+    evidence_only: bool = False
     product_blurb: str = ""
     sells: str = ""
     buyers: str = ""
@@ -56,6 +57,11 @@ def analyze_website_endpoint(
     url = (body.url or "").strip()
     if not url and not blurb:
         raise HTTPException(status_code=400, detail="Paste a website or describe what you sell.")
+    if body.evidence_only:
+        if len(url) > 1024 or len(blurb) > 1600:
+            raise HTTPException(status_code=400, detail="Shorten the website or business description.")
+        return analyze_website(url, page_html=None if url else "", product_blurb=blurb,
+                               evidence_only=True).as_dict()
     if not url:
         return analyze_website("", page_html="", product_blurb=blurb).as_dict()
     if body.crawl_live:

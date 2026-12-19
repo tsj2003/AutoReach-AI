@@ -27,6 +27,8 @@ function Brief({ campaign }) {
         <>
           <h3>{first.subject_template || campaign.subject_template || "No saved subject"}</h3>
           <p className="message-copy">{first.body_template || campaign.body_template || "No saved message"}</p>
+          {campaign.market && steps.length > 1 && <p className="muted small">Each follow-up needs approval.
+            Attainly checks the original sender’s Gmail threads before sending. A changed or unavailable thread holds the draft.</p>}
           {steps.slice(1).map((step, i) => (
             <details key={i}>
               <summary>Follow-up {i + 1} · {step.wait_days} days later</summary>

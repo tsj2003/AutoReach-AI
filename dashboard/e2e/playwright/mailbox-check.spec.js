@@ -140,3 +140,88 @@ test("owner can verify one round trip and recover a lost response on a phone", a
   expect(faults).toEqual([]);
   expect(calls).toEqual(["access","access","access","access","send","reply","times","times","times","invite","verify","cancel","access"]);
 });
+
+
+test("test consent, private reminder, monitor, scoped readback and stop on mobile", async ({ page, baseURL }) => {
+  const origin = new URL(baseURL).origin;
+  if (!["localhost", "127.0.0.1"].includes(new URL(baseURL).hostname)) throw new Error("Local test only");
+  const faults = [], writes = [];
+  const monitor = { sender_owned: true, enabled: false, threads: 0, worker_at: null, can_check: true, proof_state: "none" };
+  const grant = { audience: "testing" };
+  const sender = { id: "lab", email_address: "active-owner@example.test", status: "active", provider: "gmail",
+    ready_for_campaign: true, has_refresh_token: true, monitor, grant };
+  page.on("pageerror", error => faults.push(error.message));
+  await page.route("**/*", async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    const path = url.pathname;
+    if (path === "/api/mailboxes" && request.method() === "GET") {
+      return route.fulfill({ json: [sender, { ...sender, status: "paused", id: "hold",
+        monitor: { ...monitor, enabled: false }, email_address: "paused@example.test", ready_for_campaign: false }] });
+    }
+    if (path === "/api/mailbox-check") return route.fulfill({json: { live: false, senders: [], recipients: [] }});
+    if (path.startsWith("/api/") && request.method() !== "GET" && path !== "/api/auth/signup") {
+      writes.push([path, request.postDataJSON()]);
+      if (path === "/api/mailboxes/lab/monitor") {
+        monitor.enabled = request.postDataJSON().enabled;
+        return route.fulfill({ json: { enabled: monitor.enabled } });
+      }
+      if (path === "/api/mailboxes/lab/monitor/check") {
+        monitor.proof_state = "requested";
+        return route.fulfill({ json: { state: "requested" } });
+      }
+      return route.abort();
+    }
+    return route.continue();
+  });
+  await page.goto("/app/signup");
+  await page.getByLabel("Company name").fill("Lab");
+  await page.getByLabel("Work email").fill("monitor-" + randomUUID() + "@example.test");
+  await page.getByLabel("Password", { exact: true }).fill(randomUUID());
+  await page.getByRole("button", { name: "Start 7-day Pro trial" }).click();
+  await expect(page.getByRole("heading", {name: "New campaign"})).toBeVisible();
+  await page.goto("/app/operations/mailboxes");
+  const button = name => page.getByRole("button", { name, exact: true });
+  await expect(page.getByText(/original consent date is unavailable/)).toBeVisible();
+  await expect(page.getByRole("link", {name:/review access tomorrow/})).toBeVisible();
+  await expect(button("Turn on automatic checks")).toHaveCount(1);
+  await expect(button("Turn on automatic checks")).toBeDisabled();
+  monitor.worker_at = new Date().toISOString();
+  grant.review_by = new Date(Date.now() + 86400000 * 4).toISOString();
+  await button("Refresh").click();
+  await expect(button("Turn on automatic checks")).toBeEnabled();
+  const reminder = page.getByRole("link", { name: "Download a private reminder" });
+  const ics = decodeURIComponent((await reminder.getAttribute("href")).split(",").slice(1).join(","));
+  expect(ics).toContain("BEGIN:VALARM\r\nTRIGGER:PT0S");
+  expect(ics).not.toContain("example.test");
+  await button("Turn on automatic checks").click();
+  await expect(page.getByText(/Waiting for a sent thread/)).toBeVisible();
+  await button("Check test thread").click();
+  await expect(page.getByText(/Waiting for the background check/)).toBeVisible();
+  Object.assign(monitor, {proof_state: "matched", proof_at: new Date().toISOString(), threads: 12,
+    last_success: new Date().toISOString(), reads: 10, replies: 1, outcome: "ok"});
+  await button("Refresh").click();
+  await expect(page.getByText(/Test thread and reply matched/)).toBeVisible();
+  await expect(page.getByText(/10 threads and recorded 1 new reply/)).toBeVisible();
+  await expect(button("Check test thread")).toBeDisabled();
+  Object.assign(grant, {state: "reconnect"});
+  sender.ready_for_campaign = false;
+  await button("Refresh").click();
+  await expect(page.getByText("Automatic reply checks · Interrupted")).toBeVisible();
+  await expect(page.getByText(/Google declined the last renewal/)).toBeVisible();
+  await page.goto("/app/");
+  await page.getByRole("link",{name:"Review Gmail access"}).click();
+  Object.assign(grant, {state: "current"});
+  sender.ready_for_campaign = true;
+  await button("Refresh").click();
+  await expect(page.getByText("Automatic reply checks · On")).toBeVisible();
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({ width, height: 830 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+  await button("Stop automatic checks").click();
+  await expect(button("Turn on automatic checks")).toBeEnabled();
+  expect(writes).toEqual([["/api/mailboxes/lab/monitor", {enabled:true}],
+    ["/api/mailboxes/lab/monitor/check", {confirmed:true}], ["/api/mailboxes/lab/monitor", {enabled:false}]]);
+  expect(faults).toEqual([]);
+});

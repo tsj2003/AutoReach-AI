@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from sqlalchemy.exc import OperationalError
 
 from cockpit.api.deps import get_current_user, get_store
+from cockpit.services import hiring_watches
 from cockpit.services.hiring import JOB_URL, TOPICS, HiringUnavailable, feed
 from engine.auth import CurrentUser
 from engine.policies.plan_limits import CampaignLimitExceeded, get_plan_limits
@@ -47,6 +48,31 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class WatchChange(Input):
+    role: str = Field(min_length=1, max_length=40)
+    action: Literal["start", "review", "stop"]
+    generation: str | None = Field(default=None, min_length=32, max_length=32)
+    revision: int | None = Field(default=None, ge=0, strict=True)
+
+
+@router.get("/watches")
+def list_watches(response: Response, user: CurrentUser = Depends(get_current_user), store=Depends(get_store)):
+    response.headers["Cache-Control"] = "no-store"
+    return {**hiring_watches.read(store, user.tenant_id), "can_manage": user.role in ("owner", "admin")}
+
+
+@router.post("/watches")
+def change_watch(body: WatchChange, response: Response, user: CurrentUser = Depends(get_current_user),
+                 store=Depends(get_store)):
+    if user.role not in ("owner", "admin"):
+        raise HTTPException(403, "Ask a workspace owner or administrator to manage hiring watches.")
+    if body.role not in TOPICS:
+        raise HTTPException(422, "Choose one of the available roles.")
+    if not hiring_watches.change(store, user.tenant_id, body.role, body.action, body.generation, body.revision):
+        raise HTTPException(409, "This watch changed. Refresh to review the latest version.")
+    return list_watches(response, user, store)
+
+
 class Contact(Input):
     email: str = Field(min_length=5, max_length=254)
     name: Line | None = None
@@ -74,6 +100,12 @@ class Account(Input):
     contact: Contact | None = None
 
 
+class Followup(Input):
+    wait_days: int = Field(strict=True, ge=1, le=90)
+    subject: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f<>]+$")
+    message: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00<>]+$")
+
+
 class Experiment(Input):
     request_id: UUID
     name: Line
@@ -83,16 +115,18 @@ class Experiment(Input):
     message: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00<>]+$")
     budget_cents: int = Field(strict=True, ge=1, le=1_000_000_000)
     accounts: list[Account] = Field(min_length=1, max_length=50)
+    followups: list[Followup] = Field(default_factory=list, max_length=2)
     permission_source: Line | None = None
 
     @model_validator(mode="after")
     def review(self):
-        if "{offer}" in self.subject and ("\n" in self.offer or "\r" in self.offer):
-            raise ValueError("Keep the offer to one line when using it in the subject.")
-        for template in (self.subject, self.message):
-            extra = re.sub(r"\{(first_name|company|offer|icp_fact)\}", "", template)
-            if "{" in extra or "}" in extra:
-                raise ValueError("Use only the displayed message fields.")
+        for step in [self, *self.followups]:
+            if "{offer}" in step.subject and ("\n" in self.offer or "\r" in self.offer):
+                raise ValueError("Keep the offer to one line when using it in the subject.")
+            for template in (step.subject, step.message):
+                extra = re.sub(r"\{(first_name|company|offer|icp_fact)\}", "", template)
+                if "{" in extra or "}" in extra:
+                    raise ValueError("Use only the displayed message fields.")
         keys = {(a.source, a.key) for a in self.accounts}
         emails = [a.contact.email for a in self.accounts if a.contact]
         if len(keys) != len(self.accounts) or len(set(emails)) != len(emails):
@@ -183,7 +217,8 @@ def save_experiment(body: Experiment, response: Response, user: CurrentUser = De
                     store=Depends(get_store)):
     """No model, mailbox, scheduler, or activation call. Roll back the whole draft on any error."""
     cid = "eng_" + hashlib.sha256(f"{user.tenant_id}:{body.request_id}".encode()).hexdigest()[:32]
-    digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+    # Preserve the pre-sequence request fingerprint for retries of older drafts.
+    digest = hashlib.sha256(body.model_dump_json(exclude=None if body.followups else {"followups"}).encode()).hexdigest()
     accounts = [_account(a) for a in body.accounts]
     rows = [_row(a, i.contact, body.permission_source) for a, i in zip(accounts, body.accounts) if i.contact]
     with _write(store, user, cid) as (tx, ops):
@@ -194,8 +229,12 @@ def save_experiment(body: Experiment, response: Response, user: CurrentUser = De
             response.status_code = 200
             return {"id": cid, "status": current.status, "replayed": True}
         copy = {"subject_template": body.subject, "body_template": body.message}
+        sequence = [dict(step=1, channel="email", kind="EMAIL", wait_days=0, **copy)]
+        for number, step in enumerate(body.followups, 2):
+            sequence.append(dict(step=number, channel="email", kind="EMAIL", wait_days=step.wait_days,
+                                 subject_template=step.subject, body_template=step.message))
         settings = {**copy, "message_mode": "template", "agent_type": "copilot", "reply_mode": "hitl",
-                    "sequence": [dict(step=1, channel="email", kind="EMAIL", wait_days=0, **copy)]}
+                    "sequence": sequence}
         ops.create_engagement(
             id=cid, tenant_id=user.tenant_id, enforce_plan=True, status="paused",
             customer_name=body.name, offer=body.offer, icp_description=body.audience,

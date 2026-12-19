@@ -241,3 +241,109 @@ test("only explicit public filters round-trip, with no CSV material or contact f
   assert.throws(() => readSaved(JSON.stringify([{ ...record, rows: [["unexpected value"]] }])));
   assert.throws(() => readSaved("{"));
 });
+
+
+import { related, profileSearches, topicIndex } from "../src/market/recommend.js";
+import { openingFor, sequenceReview, followupOptions } from "../src/market/sequence.js";
+
+test("similarity ranks uncommon exact evidence first, respects constraints, dedupes websites and keeps explanations", () => {
+  const rows = technology({ format: 1, companies: {
+    Q1: ["Example", "seed.test", ["ES"], ["Payments", "software"], ["software company"]],
+    Q2: ["Alias", "seed.test", ["ES"], ["Payments"], []],
+    Q3: ["Library", "library.test", ["ES"], ["software"], ["software company"]],
+    Q4: ["Rare", "rare.test", ["DE"], ["Payments"], []],
+    Q5: ["Nearby", "near.test", ["ES"], ["payments"], []],
+    Q6: ["Twin", "near.test", ["ES"], ["payments"], []],
+    Q7: ["Only a word", "diff.test", ["ES"], ["Mobile payments"], []],
+    Q8: ["Blocked", "b.test", ["ES"], ["Payments"], []],
+  } });
+  const frequencies = topicIndex(rows);
+  const calculate = filter => related(rows[0], scan({ exclude: "blocked", ...filter }, rows).result, frequencies);
+  assert.deepEqual(calculate({}).results.map(o => o.row.key), ["Q5", "Q4", "Q3"]);
+  assert.deepEqual(calculate({ place: "Spain" }).results.map(o => o.row.key), ["Q5", "Q3"]);
+  assert.match(calculate({}).results[0].reason, /payments.*Spain/);
+  assert.equal(calculate({ terms: "library" }).broadOnly, true);
+  const multi = related(companies[2], scan({}).result, topicIndex(companies)).results;
+  assert.equal(multi[0].row.title, "P2");
+  assert.equal(multi[0].row, multi[0].evidence[0]);
+  assert.equal(multi[0].evidence.length, 2);
+});
+
+test("real index comparisons cite only overlapping source topics on the visible row", () => {
+  for (const [name, build] of [["technology", technology], ["cordis", projects]]) {
+    const rows = build(JSON.parse(readFileSync(new URL("../public/market/" + name + ".json", import.meta.url))));
+    const { result } = scan(interpret("AI", []), rows);
+    const { results } = related(result[0].row, result, topicIndex(rows));
+    assert.ok(results.length > 0);
+    for (const item of results) {
+      assert.ok(item.row.topics.includes(item.segment));
+      assert.ok(result[0].row.topics.some(t => t.toLowerCase() === item.segment.toLowerCase()));
+      assert.notEqual(item.row.key, result[0].row.key);
+    }
+  }
+});
+
+test("business suggestions reproduce nonzero matches without erasing exclusions or relying on a low evidence guess", () => {
+  const profile = { status: "ok", source: "evidence", target_industries: ["AI", "Artificial intelligence"],
+    search_keywords: ["Empty", "software", "ML", "Fintech in the US"] };
+  const check = (data) => profileSearches(data, companies, at, { ...initialFilter, exclude: "second" });
+  assert.deepEqual(check(profile).map(o => [o.label, o.count]), [["AI", 1], ["software", 1], ["ML", 2]]);
+  assert.deepEqual(check({ ...profile, status: "low_evidence" }), []);
+  assert.deepEqual(check({ ...profile, source: "fallback" }), []);
+  for (const option of check(profile)) assert.equal(scan(option.query).result.length, option.count);
+});
+
+test("reviewed steps check every merged draft, show cumulative dates and never upgrade an expired signal", () => {
+  const item = selection(scan({}).result[0]);
+  const draft = { ...defaultDraft, offer: "A short example.", followups: followupOptions };
+  const report = sequenceReview(draft, [item], at);
+  assert.deepEqual(report.schedule, [0, 3, 8]);
+  assert.deepEqual(report.errors, []);
+  const bad = step => sequenceReview({ ...draft, followups: [{ ...followupOptions[0], ...step }] }, [item], at).errors;
+  for (const patch of [{ wait_days: 0 }, { wait_days: 2.3 }, { subject: "{fake}" }, { message: "" }]) {
+    assert.ok(bad(patch).length);
+  }
+  const expired = { ...item, row: { ...item.row, source: "hiring", expires: at / 1000 } };
+  assert.equal(openingFor(expired, at), "");
+  assert.match(sequenceReview(draft, [expired], at).issues.join(" "), /expired/);
+  assert.equal(preview("{first_name}", { ...item, name: "Ana Hart" }, ""), "Ana");
+});
+
+
+test("listed roles use referenced statements, filter by role and leave the campaign contact empty", async () => {
+  const { technologyFilters } = await import("../src/market/data.js");
+  const data = JSON.parse(readFileSync(new URL("../public/market/technology.json", import.meta.url)));
+  const rows = technology(data);
+  const listing = technologyFilters(interpret("SaaS CEOs", []));
+  assert.equal(listing.leadership, "P169");
+  assert.equal(listing.terms, "saas");
+  assert.throws(() => technologyFilters(interpret("founders and CEOs", [])), /one listed role/);
+  const firms = search(rows, listing, at).result;
+  assert.ok(firms.length);
+  for (const firm of firms) {
+    const key = firm.row.key;
+    assert.ok(data.leadership.claims[key].some(([prop])=>prop==="P169"));
+    assert.equal(payload([selection(firm)], null)[0].contact, null);
+    assert.ok(firm.row.leaders.every(p => /^Q\d+$/.test(p.id) && !p.name.includes("@") && !p.email));
+    assert.ok(!JSON.stringify(payload([selection(firm)], null)).includes('"leaders"'));
+  }
+  const saved = criteria("technology", "", listing);
+  assert.equal(saved.filters.leadership, "P169");
+  assert.equal(criteria("cordis", "", listing), null);
+  assert.equal(criteria("technology", "", {...listing,leadership:"CEO"}), null);
+  assert.equal(criteria("technology", "", {...listing,leadership:undefined}).filters.leadership, "");
+  assert.equal(scan({leadership: "any"}, rows).total, Object.keys(data.leadership.claims).length);
+});
+
+test("a public role hint requires exact company domain and name and cannot reactivate a stop", () => {
+  const [row] = technology({format:1,companies:{Q1:["Workshop","workshop.test",["US"],["Finance"],[]]},
+    leadership:{asOf:"2026-12-19",claims:{Q1:[["P169","Q2","Director Example"],["P112","Q2","Director Example"]]}}});
+  const list = (domain, name, stop) => readSheet(
+    "company,domain,email,full_name,unsubscribed\nWorkshop," + domain + ",guest@example.test," + name + "," + stop);
+  const suggestions = matchesFor(list("workshop.test","Director Example","no"), row);
+  assert.equal(suggestions[0].listed,"CEO, Founder");
+  assert.equal(matchesFor(list("workshop.test","director example","yes"), row)[0].listed, undefined);
+  assert.equal(matchesFor(list("","Director Example","no"), row)[0].listed, undefined);
+  assert.equal(matchesFor(list("workshop.test","Director","no"), row)[0].listed, undefined);
+  assert.deepEqual(matchesFor(list("another.test","Director Example","no"), row), []);
+});

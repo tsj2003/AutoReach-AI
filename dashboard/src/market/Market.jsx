@@ -6,6 +6,8 @@ import { api } from "../api/client.js";
 import { useAuth } from "../contexts/AuthContext.jsx";
 import { defaultDraft, idOf, matchesFor, payload, preview, selection } from "./data.js";
 import Discover, { Evidence } from "./Discover.jsx";
+import { Followups, Timeline } from "./Sequence.jsx";
+import { openingFor, sequenceReview } from "./sequence.js";
 import "./market.css";
 
 const steps = ["Find companies", "Review shortlist", "Prepare campaign"];
@@ -35,6 +37,7 @@ function SelectedCompany({ item, sheet, now, edit, remove }) {
   const held = sheet?.stops.has(item.email.trim().toLowerCase());
   const [show, setShow] = useState(Boolean(item.email));
   const [limit, setLimit] = useState(4);
+  const suggestion = openingFor(item, now);
   return <article className="mk-company mk-review-row">
     <div className="mk-company-head">
       <div><h3>{row.name}</h3><span className="muted small">{sources[row.source]} · {item.segment}</span></div>
@@ -45,11 +48,20 @@ function SelectedCompany({ item, sheet, now, edit, remove }) {
       <textarea value={item.opening} rows={2} maxLength={180} placeholder="What specifically connects your offer to this business?"
         onChange={(e) => edit({ opening: e.target.value })} />
     </label>
+    {suggestion && item.opening !== suggestion && <details className="mk-feedback">
+      <summary>Suggest a line from this source</summary>
+      <p>{suggestion}</p>
+      <button type="button" className="btn small" onClick={() => edit({ opening: suggestion })}>
+        {item.opening ? "Replace opening line" : "Use this line"}
+      </button>
+    </details>}
     {matches.length > 0 && <div className="mk-contacts">
       <strong>Possible matches in your CSV</strong>
       <p className="muted small">Confirm the company and person yourself. A match gives no permission to send.</p>
       {matches.slice(0, limit).map((c) => <div key={c.email} className="mk-line">
-        <span>{[c.name, c.title, c.email].filter(Boolean).join(" · ")}</span>
+        <span>{[c.name, c.title, c.email].filter(Boolean).join(" · ")}
+          {c.listed && <small className="mk-same">Same name and company domain as a listed {c.listed}. Check identity.</small>}
+        </span>
         {c.held ? <strong className="mk-hold">Opted out</strong> :
           <button type="button" className="btn small" aria-pressed={item.email === c.email}
             onClick={() => { edit({ email: c.email, name: c.name || "", title: c.title || "" }); setShow(true); }}>
@@ -70,8 +82,11 @@ function SelectedCompany({ item, sheet, now, edit, remove }) {
   </article>;
 }
 
-function Compose({ list, draft, edit, contacts, user, save, busy, back }) {
+function Compose({ list, draft, edit, contacts, user, save, busy, back, now }) {
   const [index, setIndex] = useState(0);
+  const [touch, show] = useState(0);
+  const current = draft.followups[touch - 1] || draft;
+  const report = sequenceReview(draft, list, now);
   const item = list[index] || list[0];
   const field = (key) => ({ value: draft[key], onChange: (e) => edit({ ...draft, [key]: e.target.value }) });
   const groups = new Map();
@@ -93,9 +108,10 @@ function Compose({ list, draft, edit, contacts, user, save, busy, back }) {
           <input required maxLength={180} {...field("permission")} placeholder="How and when did they ask to hear from you?" />
         </label>}
         <h2>First email</h2>
-        <label>Subject<input required maxLength={200} {...field("subject")} /></label>
-        <label>Message<textarea required rows={9} maxLength={4000} {...field("message")} /></label>
+        <label>Subject<input required maxLength={200} onFocus={() => show(0)} {...field("subject")} /></label>
+        <label>Message<textarea required rows={9} maxLength={4000} onFocus={() => show(0)} {...field("message")} /></label>
         <p className="muted small">Use <code>{"{first_name}"}</code>, <code>{"{company}"}</code>, <code>{"{offer}"}</code> and <code>{"{icp_fact}"}</code> for the reviewed opening line.</p>
+        <Followups {...{ draft, edit, show }} />
       </section>
       <div className="mk-preview-column">
         <section className="mk-card mk-inputs">
@@ -105,10 +121,11 @@ function Compose({ list, draft, edit, contacts, user, save, busy, back }) {
               {list.map(({ row }, i) => <option key={idOf(row)} value={i}>{row.name}</option>)}
             </select>
           </label>
+          <Timeline report={report} selected={touch} show={show} />
           <div className="mk-letter">
             <div className="muted small">{item.email || "Research only · no recipient"}</div>
-            <h3>{preview(draft.subject, item, draft.offer)}</h3>
-            <div>{preview(draft.message, item, draft.offer || "[Your offer]")}</div>
+            <h3>{preview(current.subject, item, draft.offer)}</h3>
+            <div>{preview(current.message, item, draft.offer || "[Your offer]")}</div>
           </div>
           <p className="muted small">The greeting uses “there” without a name. Check the copy for each company.</p>
         </section>
@@ -116,6 +133,7 @@ function Compose({ list, draft, edit, contacts, user, save, busy, back }) {
           <h2>Save for review</h2>
           <div>{[...groups].map(([name, n]) => <div key={name} className="mk-line"><span>{name}</span><b>{n}</b></div>)}</div>
           <div>{contacts} contacts · {list.length - contacts} companies without a contact</div>
+          {draft.followups.length > 0 && <div>Up to {contacts * (draft.followups.length + 1)} individual approvals for this list.</div>}
           {user ? <>
             <p className="muted small">Save to {user.tenant_name}. Workspace opt-outs stay blocked. You’ll still need to activate the campaign and approve each email.</p>
             <button className="btn primary" type="submit">{busy ? "Saving…" : "Save paused campaign"}</button>
@@ -208,6 +226,8 @@ export default function Market() {
     if (!user || pending.current) return;
     setError(""); setBusy(true); pending.current = true;
     try {
+      const issue = sequenceReview(draft, list, now).errors[0];
+      if (issue) throw new Error(issue);
       request.current ??= crypto.randomUUID();
       const body = payload(list, draft, sheet?.stops, request.current);
       const result = await api.post("/api/market/campaigns", body);
@@ -241,7 +261,7 @@ export default function Market() {
             <p className="muted">{[
               "Search tech companies, EU projects, remote jobs or your own list.",
               "Check the source and edit each opening line. Companies can stay on the list without a contact.",
-              "Write one message, then check how it reads for each company.",
+              "Preview each email for every company. Add up to two optional follow-ups.",
             ][step]}</p>
           </div>
           <nav className="mk-steps" aria-label="Campaign preparation">
@@ -253,7 +273,7 @@ export default function Market() {
           </nav>
         </div>
         {error && <div className="error" ref={feedback} tabIndex={-1} role="alert">{error}</div>}
-        <Discover selected={list} onToggle={toggle} sheet={sheet} setSheet={setSheet} now={now}
+        <Discover selected={list} onToggle={toggle} sheet={sheet} setSheet={setSheet} now={now} {...{ user, draft, setDraft }}
           onRefresh={() => setNow(Date.now())} active={step === 0} />
         {step === 1 && <section className="mk-review-grid">
           <div>
@@ -272,7 +292,7 @@ export default function Market() {
             <button className="mk-text" onClick={() => go(0)}>Back to search</button>
           </div>
         </section>}
-        {step === 2 && <Compose {...{ list, draft, contacts, user, save }} edit={setDraft}
+        {step === 2 && <Compose {...{ list, draft, contacts, user, save, now }} edit={setDraft}
           busy={busy || loading} back={() => go(1)} />}
       </main>
       {step === 0 && !!list.length && <div className="mk-tray">

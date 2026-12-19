@@ -92,15 +92,15 @@ export default function Landing() {
           <ol>
             <li>
               <h3>Choose an audience</h3>
-              <p>Compare segments, check the sources and make a shortlist. Save a search in your browser to spot changes when you return.</p>
+              <p>Describe your buyers, find similar companies and see their shared topics. Sign in to watch recent remote job listings by role.</p>
             </li>
             <li>
               <h3>Prepare your message</h3>
-              <p>Match your CSV or add contacts you have permission to email. Edit the opening for each company, then save a paused campaign.</p>
+              <p>Match contacts who asked to hear from you. Review opening lines against their sources and add up to two optional follow-ups.</p>
             </li>
             <li>
               <h3>Review and send</h3>
-              <p>Connect Gmail and run the domain checks. Activate the campaign, review each draft and choose which emails to send.</p>
+              <p>Connect Gmail, check your sending domain and approve each email. Turn on reply checks and compare meetings by segment.</p>
             </li>
           </ol>
         </section>
@@ -129,14 +129,27 @@ export default function Landing() {
               <p><a href="/app/handoff.html">Check a handoff</a> without signing in. Save the checker to compare campaign history and opt-outs offline after your trial ends.</p>
             </details>
             <details>
+              <summary>How do automatic checks work?</summary>
+              <p>Workspace owners can enable checks for known threads in active campaigns. New replies go to the inbox for review.
+                Google connections in Testing can require reconnecting every seven days. Check the worker status under Mailboxes.</p>
+              <p>Consenting testers can report the folder where a test landed. Each placement panel keeps unreported results visible.</p>
+            </details>
+            <details>
               <summary>What happens after the trial?</summary>
               <p>New accounts get seven days on Pro, then switch to the free plan unless you buy a plan. See current limits and checkout availability under Plan &amp; usage. Your Gmail subscription is separate.</p>
             </details>
           </div>
         </section>
+        <section className="ev-invite">
+          <div><p className="eyebrow">For agencies</p><h2>Moving a client between sending tools?</h2>
+            <p>Try the free opt-out checker or register interest in a guided handoff for one client.
+              Proposed pilot price · US$750 once. No payment or files required to express interest.</p></div>
+          <Link className="btn" to={user ? "/evidence?view=pilot" : "/signup?pilot=agency"}>Review agency pilot</Link>
+        </section>
       </main>
       <footer className="public-foot">
         <AttainlyLogo size={39} />
+        <Link to="/privacy">Privacy and data use</Link>
         <Link className="btn primary" to={start}>{action}</Link>
       </footer>
     </div>

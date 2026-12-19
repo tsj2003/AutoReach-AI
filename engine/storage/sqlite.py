@@ -59,6 +59,15 @@ from engine.security.secrets import decrypt_json_blob, decrypt_text, encrypt_jso
 
 metadata = MetaData()
 
+# Older releases created this same table lazily. Use the normal startup lock
+# before serving traffic, so heartbeats and reply cursors only read/write data.
+kv_store = Table(
+    "autoreach_kv_store", metadata,
+    Column("key", String(255), primary_key=True),
+    Column("value_text", Text, nullable=False),
+    Column("updated_at", String(64), nullable=False),
+)
+
 # ── Auth tables (M1) ─────────────────────────────────────────────────────────
 
 tenants_table = Table(
@@ -375,6 +384,91 @@ reply_poll_schedule = Table(
     Column("mailbox_id", String, primary_key=True),
     Column("campaign_id", String, nullable=False),
     Column("next_due", DateTime(timezone=True), nullable=False),
+)
+
+
+# One opt-in per mailbox. Deletion invalidates outstanding work. Re-enabling
+# creates a new generation so delayed jobs cannot reuse an old permission.
+reply_monitors = Table(
+    "reply_monitors", metadata,
+    Column("mailbox_id", String, primary_key=True),
+    Column("tenant_id", String, nullable=False, index=True),
+    Column("user_id", String, nullable=False),
+    Column("generation", String, nullable=False),
+    Column("enabled_at", DateTime(timezone=True), nullable=False),
+    Column("last_attempt", DateTime(timezone=True)),
+    Column("last_success", DateTime(timezone=True)),
+    Column("outcome", String, nullable=False, default="waiting"),
+    Column("reads", Integer, nullable=False, default=0),
+    Column("replies", Integer, nullable=False, default=0),
+    Column("proof_check", String),
+    Column("proof_state", String, nullable=False, default="none"),
+    Column("proof_at", DateTime(timezone=True)),
+    Index("ix_reply_monitor_proof", "proof_state", "proof_at"),
+)
+
+
+# One shared, bounded public page history per role. Workspace state holds
+# a cursor only. A watch never creates a prospect or activates a campaign.
+hiring_channels = Table(
+    "hiring_channels", metadata,
+    Column("role", String, primary_key=True),
+    Column("revision", Integer, nullable=False, default=0),
+    Column("floor", Integer, nullable=False, default=0),
+    Column("items", JSON, nullable=False, default=list),
+    Column("checked", Integer, nullable=False, default=0),
+    Column("failed", Integer, nullable=False, default=0),
+    Column("due", Integer, nullable=False, default=0),
+    Column("lease", String),
+)
+
+hiring_watches = Table(
+    "hiring_watches", metadata,
+    Column("tenant_id", String, primary_key=True),
+    Column("role", String, primary_key=True, index=True),
+    Column("generation", String, nullable=False),
+    Column("reviewed", Integer, nullable=False),
+    Column("started", Integer, nullable=False),
+)
+
+
+# A reporting slot is a one-use survey response. Never store addresses,
+# message bodies or shared mailbox credentials in the panel.
+placement_panels = Table(
+    "placement_panels", metadata,
+    Column("id", String, primary_key=True),
+    Column("tenant_id", String, nullable=False, index=True),
+    Column("label", String, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("closed_at", DateTime(timezone=True)),
+    UniqueConstraint("tenant_id", "label"),
+)
+
+placement_slots = Table(
+    "placement_slots", metadata,
+    Column("id", String, primary_key=True),
+    Column("panel_id", String, nullable=False, index=True),
+    Column("number", Integer, nullable=False),
+    Column("provider", String, nullable=False),
+    Column("folder", String),
+    Column("reported_at", DateTime(timezone=True)),
+    UniqueConstraint("panel_id", "number"),
+)
+
+pilot_requests = Table(
+    "pilot_requests", metadata,
+    Column("tenant_id", String, primary_key=True),
+    Column("user_id", String, nullable=False),
+    Column("offer", String, nullable=False),
+    Column("requested_at", DateTime(timezone=True), nullable=False),
+)
+
+removal_requests = Table(
+    "removal_requests", metadata,
+    Column("tenant_id", String, primary_key=True),
+    Column("user_id", String, primary_key=True),
+    Column("requested_at", DateTime(timezone=True), nullable=False, index=True),
 )
 
 
@@ -927,6 +1021,14 @@ def open_storage(url: str = "sqlite:///autoreach_engine.db") -> tuple[
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def monitored_receipt():
+    """Same eligibility rule in the owner count, the scheduler and the thread reader."""
+    e, p = events_table.c, prospects_table.c
+    return ((e.kind == EventKind.EMAIL_SENT.value) & (e.payload["gmail_message_id"].as_string() != "")
+            & (e.payload["gmail_thread_id"].as_string() != "")
+            & p.status.in_(("new", "sent", "contacted", "replied")) & (p.email != ""))
+
+
 class ProspectLimitExceeded(ValueError):
     """Adding the net-new contacts in an import would exceed the plan."""
 
@@ -1050,9 +1152,10 @@ class SqliteStore:
     def renew_gmail(self, mailbox, *, user_id: str, credentials_json: dict,
                     client_id: str, client_secret: str) -> bool:
         """Refresh a connection without changing its address, volume counters or pause state."""
+        from uuid import uuid4
         m = mailboxes_table.c
         with self._holder.conn() as c:
-            return c.execute(mailboxes_table.update().where(
+            renewed = c.execute(mailboxes_table.update().where(
                 m.id == mailbox.id, m.tenant_id == mailbox.tenant_id, m.provider == "gmail",
                 m.email_address == mailbox.email_address, m.status != "revoked",
                 (m.user_id == user_id) | m.user_id.is_(None),
@@ -1062,6 +1165,15 @@ class SqliteStore:
                 last_error=case((m.status == "paused", m.last_error), else_=None),
                 updated_at=datetime.now(timezone.utc),
             )).rowcount == 1
+            if renewed:
+                # Consent follows the same account. A previous diagnostic and queued tasks do not.
+                t = reply_monitors.c
+                c.execute(reply_monitors.update().where(t.mailbox_id == mailbox.id,
+                    t.tenant_id == mailbox.tenant_id, t.user_id == user_id).values(
+                    generation=uuid4().hex, last_attempt=None, last_success=None, outcome="waiting",
+                    reads=0, replies=0, proof_state="none", proof_check=None, proof_at=None,
+                ))
+            return renewed
 
     def update_mailbox_credentials(self, mailbox_id: str, *, credentials_json: dict) -> None:
         with self._holder.conn() as c:
@@ -1070,12 +1182,52 @@ class SqliteStore:
                 updated_at=datetime.now(timezone.utc),
             ))
 
+    def finish_gmail_refresh(self, original, *, credentials_json=None, error=None, revoke=False) -> bool:
+        """A slow access refresh must never replace or revoke a newer offline grant."""
+        m = mailboxes_table.c
+        with self._holder.conn() as c:
+            if c.dialect.name == "sqlite" and not c.connection.driver_connection.in_transaction:
+                c.exec_driver_sql("BEGIN IMMEDIATE")
+            row = c.execute(select(mailboxes_table).where(
+                m.id == original.id, m.tenant_id == original.tenant_id, m.provider == "gmail", m.status != "revoked",
+            ).with_for_update()).first()
+            if not row:
+                return False
+            latest = _row_to_mailbox(row)
+            if latest.oauth_client_id != original.oauth_client_id or latest.credentials_json != original.credentials_json:
+                return False
+            values = dict(updated_at=datetime.now(timezone.utc))
+            if credentials_json is not None:
+                values["credentials_json"] = encrypt_json_blob(dict(credentials_json))
+            if error is not None:
+                values["last_error"] = error[:500]
+            if revoke:
+                values["status"] = "revoked"
+                c.execute(reply_monitors.delete().where(reply_monitors.c.mailbox_id == original.id))
+            c.execute(mailboxes_table.update().where(m.id == original.id).values(**values))
+            return True
+
+    def disconnect_mailbox(self, mailbox_id, tenant_id):
+        """One explicit disconnection removes locally stored access and monitoring together."""
+        m = mailboxes_table.c
+        with self._holder.conn() as c:
+            removed = c.execute(mailboxes_table.update().where(
+                m.id == mailbox_id, m.tenant_id == tenant_id,
+            ).values(status="revoked", credentials_json=None, oauth_client_id=None, oauth_client_secret=None,
+                     updated_at=datetime.now(timezone.utc), last_error="disconnected by user")).rowcount
+            if removed:
+                c.execute(reply_monitors.delete().where(reply_monitors.c.mailbox_id == mailbox_id,
+                                                        reply_monitors.c.tenant_id == tenant_id))
+            return removed == 1
+
     def update_mailbox_status(self, mailbox_id: str, *, status: str, last_error: Optional[str] = None) -> None:
         vals = {"status": status, "updated_at": datetime.now(timezone.utc)}
         if last_error is not None:
             vals["last_error"] = last_error
         with self._holder.conn() as c:
             c.execute(mailboxes_table.update().where(mailboxes_table.c.id == mailbox_id).values(**vals))
+            if status in {"paused", "revoked"}:
+                c.execute(reply_monitors.delete().where(reply_monitors.c.mailbox_id == mailbox_id))
 
     @staticmethod
     def _deliveries(c: Connection, campaigns, now: datetime) -> int:
@@ -1988,7 +2140,7 @@ class SqliteStore:
         now = datetime.now(timezone.utc)
         e, m, a, p, r = (events_table.c, mailboxes_table.c, engagements_table.c,
                          prospects_table.c, reply_poll_schedule.c)
-        thread = e.payload["gmail_thread_id"].as_string()
+        opt, u = reply_monitors.c, users_table.c
         next_campaign = func.coalesce(
             func.min(case((a.id > r.campaign_id, a.id))), func.min(a.id),
         ).label("campaign_id")
@@ -1997,10 +2149,13 @@ class SqliteStore:
             .join(engagements_table, a.id == e.engagement_id)
             .join(prospects_table, (p.id == e.prospect_id) & (p.engagement_id == a.id))
             .join(mailboxes_table, (m.id == e.payload["mailbox_id"].as_string()) & (m.tenant_id == a.tenant_id))
+            .join(reply_monitors, (opt.mailbox_id == m.id) & (opt.tenant_id == m.tenant_id)
+                  & (opt.user_id == m.user_id))
+            .join(users_table, (u.id == opt.user_id) & (u.tenant_id == opt.tenant_id))
             .outerjoin(reply_poll_schedule, r.mailbox_id == m.id)
-            .where(a.status == "active", m.status.in_(("active", "warming")), m.provider == "gmail",
-                   p.status.in_(("new", "sent", "contacted", "replied")), p.email.is_not(None),
-                   e.kind == EventKind.EMAIL_SENT.value, thread.is_not(None), thread != "",
+            .where(u.role == "owner", u.is_active.is_(True), a.status == "active",
+                   m.status.in_(("active", "warming")), m.provider == "gmail",
+                   monitored_receipt(),
                    or_(r.next_due.is_(None), r.next_due <= now))
             .group_by(m.id, r.next_due)
             .order_by(r.next_due.asc().nulls_first(), m.id).limit(limit))
@@ -2019,7 +2174,8 @@ class SqliteStore:
                     claimed.append((campaign, mailbox))
         return claimed
 
-    def pollable_threads(self, engagement_id: str, mailbox_id: Optional[str], *, after: str, limit: int):
+    def pollable_threads(self, engagement_id: str, mailbox_id: Optional[str], *, after: str, limit: int,
+                         monitored: bool = False):
         """Page through actual sends. Unrelated events and unsent CSV rows cannot hide a thread."""
         thread = events_table.c.payload["gmail_thread_id"].as_string()
         query = (
@@ -2027,10 +2183,14 @@ class SqliteStore:
             .join(events_table, events_table.c.prospect_id == prospects_table.c.id)
             .where(events_table.c.engagement_id == engagement_id,
                    prospects_table.c.engagement_id == engagement_id,
-                   events_table.c.kind == EventKind.EMAIL_SENT.value,
-                   prospects_table.c.status.in_(("sent", "contacted", "new", "replied", "delivery_review")),
-                   prospects_table.c.email.is_not(None), thread.is_not(None), thread != "")
+                   prospects_table.c.engagement_id == events_table.c.engagement_id)
         )
+        if monitored:
+            query = query.where(monitored_receipt())
+        else:
+            query = query.where(events_table.c.kind == EventKind.EMAIL_SENT.value,
+                prospects_table.c.status.in_(("sent", "contacted", "new", "replied", "delivery_review")),
+                prospects_table.c.email.is_not(None), thread.is_not(None), thread != "")
         if mailbox_id:
             query = query.where(events_table.c.payload["mailbox_id"].as_string() == mailbox_id)
         # Some providers return multiple acceptances on a single thread. Group in a
@@ -2372,38 +2532,18 @@ class SqliteStore:
     def upsert_prospect(self, prospect: Prospect, *, tenant_id: Optional[str] = None) -> None:
         self.save_prospect(prospect, tenant_id=tenant_id)
 
-    def _ensure_kv_table(self) -> None:
-        from sqlalchemy import text as sa_text
-        with self._holder.engine.begin() as c:
-            c.execute(
-                sa_text(
-                    "CREATE TABLE IF NOT EXISTS autoreach_kv_store ("
-                    "key VARCHAR(255) PRIMARY KEY, "
-                    "value_text TEXT NOT NULL, "
-                    "updated_at VARCHAR(64) NOT NULL"
-                    ")"
-                )
-            )
-
     def get_kv(self, key: str) -> Optional[str]:
-        from sqlalchemy import text as sa_text
-        self._ensure_kv_table()
-        with self._holder.engine.begin() as c:
-            row = c.execute(
-                sa_text("SELECT value_text FROM autoreach_kv_store WHERE key = :k"),
-                {"k": key},
-            ).first()
-            return str(row[0]) if row else None
+        with self._holder.conn() as c:
+            return c.scalar(select(kv_store.c.value_text).where(kv_store.c.key == key))
 
     def set_kv(self, key: str, value: str) -> None:
-        from sqlalchemy import text as sa_text
-        self._ensure_kv_table()
         now = datetime.now(timezone.utc).isoformat()
-        with self._holder.engine.begin() as c:
-            c.execute(sa_text(
-                "INSERT INTO autoreach_kv_store (key, value_text, updated_at) VALUES (:k, :v, :u) "
-                "ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at"
-            ), {"k": key, "v": str(value), "u": now})
+        with self._holder.conn() as c:
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            values = {"value_text": str(value), "updated_at": now}
+            c.execute(insert(kv_store).values(key=key, **values).on_conflict_do_update(
+                index_elements=[kv_store.c.key], set_=values,
+            ))
 
 
 
