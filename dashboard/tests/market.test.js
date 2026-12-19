@@ -37,9 +37,46 @@ test("a plain-language brief stays inspectable including limitations", () => {
   assert.equal(interpret("Upcoming projects in Germany", []).window, "soon");
   assert.equal(interpret("SMEs in Spain", []).small, true);
   assert.equal(interpret("Sales in the UK", []).place, "United Kingdom");
+  assert.equal(interpret("Sales in the U.K.", []).place, "United Kingdom");
+  assert.equal(interpret("Software in the U.S.A.", []).place, "United States");
+  assert.equal(interpret("Find https://www.excluding.ai/", []).terms, "excluding.ai");
   assert.equal(interpret("first sales leader", []).terms, "first sales leader");
   assert.equal(interpret("software in India with 10–50 employees", []).max, "50");
   assert.equal(interpret("Healthcare in Côte d’Ivoire", ["Côte d’Ivoire"]).place, "Côte d’Ivoire");
+});
+
+test("industry queries require topic evidence and domains remain directly searchable", () => {
+  const rows = technology({ format: 1, companies: {
+    Q1: ["Studio", "studio.ai", ["DE"], ["design"], ["software company"]],
+    Q2: ["Market AI", "market.example", ["DE"], ["retail"], ["software company"]],
+    Q3: ["Research", "research.example", ["DE"], ["generative artificial intelligence"], ["startup company"]],
+    Q4: ["Network", "network.us", ["IN"], ["SaaS"], ["technology company"]],
+    Q5: ["Systems", "systems.test", ["DE"], ["artificial", "intelligence"], ["company"]],
+  } });
+  const find = (query) => scan(interpret(query, []), rows).result;
+  for (const query of ["AI companies in Germany", "artificial intelligence in Germany"]) {
+    assert.deepEqual(find(query).map((c) => c.row.key), ["Q3"]);
+    assert.match(find(query)[0].reason, /generative artificial intelligence/i);
+  }
+  assert.deepEqual(find("https://www.studio.ai").map((c) => c.row.key), ["Q1"]);
+  assert.equal(find("Find studio.ai.")[0].reason, "Exact domain · studio.ai");
+  assert.deepEqual(find("network.us").map((c) => c.row.key), ["Q4"]);
+  assert.equal(find("studio.ai in the US").length, 0);
+  assert.equal(find("Software in Germany excluding studio.ai").length, 1);
+  assert.equal(find("software as a service in India")[0].row.key, "Q4");
+  assert.equal(find("studio").length, 1);
+});
+
+test("the AI shortcut requires a related source topic for every result in both published indexes", () => {
+  for (const [name, build] of [["technology", technology], ["cordis", projects]]) {
+    const rows = build(JSON.parse(readFileSync(new URL("../public/market/" + name + ".json", import.meta.url))));
+    for (const brief of ["AI companies in Germany", "AI"]) {
+      const { result } = scan(interpret(brief, []), rows);
+      assert.ok(result.length > 0);
+      assert.ok(result.every((c) => c.evidence.every((r) =>
+        r.topics.some((t) => /\b(ai|artificial intelligence)\b/i.test(t)))));
+    }
+  }
 });
 
 test("compare the union instead of summing overlapping companies", () => {

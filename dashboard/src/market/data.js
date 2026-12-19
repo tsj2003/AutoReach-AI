@@ -17,8 +17,12 @@ export const fmtDate = (date) => date ? new Date(date).toLocaleDateString("en-GB
   { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "No date";
 
 function prepare(row) {
-  const facts = [row.name, row.domain, row.title, row.description, ...row.topics];
-  return { ...row, text: " " + words(facts.join(" ")) + " " };
+  // An address ending in .ai or .us says nothing about an industry or country.
+  const publicIndex = row.source === "cordis" || row.source === "technology";
+  const facts = [row.title, row.description, ...row.topics];
+  const evidence = publicIndex ? row.topics : facts;
+  return { ...row, text: " " + words([row.name, ...facts].join(" ")) + " ",
+    sectorText: " " + evidence.map(words).join(" | ") + " " };
 }
 
 export function projects(data) {
@@ -147,11 +151,33 @@ const regionNames = ["US", "GB", "IN", "DE", "CA", "AU", "FR", "ES", "IT", "NL",
   "PL", "SG", "AE", "CN", "CH", "FI", "PT", "ZA", "MX", "IE", "DK", "AT"].map((code) => region.of(code));
 const fillers = new Set("i want me show find looking for search please companies company firms firm businesses teams team organizations organisations who which that are is in based from the with on and of at doing working projects project a an".split(" "));
 
+const aliasesByWord = { ai: "artificial intelligence", ml: "machine learning", iot: "internet of things",
+  saas: "software as a service", b2b: "business to business", b2c: "business to consumer",
+  fintech: "financial technology" };
+
+// Extract whole hostnames before normalizing dots, stop words and country names.
+function parts(raw) {
+  const sites = [], other = [];
+  for (const term of lower(raw).split(/[\s,;]+/)) {
+    if (/^u\.(s(\.a)?|k)\.?$/.test(term)) {
+      other.push(term.replaceAll(".", ""));
+      continue;
+    }
+    const site = term.replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/[/?.!]+$/, "");
+    if (/^(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}$/.test(site)) sites.push(site);
+    else other.push(term);
+  }
+  let text = " " + words(other.join(" ")) + " ";
+  for (const [short, full] of Object.entries(aliasesByWord)) text = text.replaceAll(" " + full + " ", " " + short + " ");
+  return { text, sites };
+}
+
 export function interpret(brief, available) {
   const out = { ...initialFilter };
-  let [text, exclude] = words(brief).split(/\b(?:excluding|except|exclude|without)\b/);
-  out.exclude = (exclude || "").trim();
-  text = " " + text.trim() + " ";
+  const [include, ...omit] = clean(brief).split(/(?:^|[\s,;])(?:excluding|except|exclude|without)(?=[\s,;:]|$)/i);
+  let { text, sites } = parts(include);
+  const negative = parts(omit.join(" "));
+  out.exclude = [negative.text.trim(), ...negative.sites].filter(Boolean).join(" ");
   const remove = (regex) => {
     if (!regex.test(text)) return false;
     text = text.replace(regex, " ");
@@ -172,15 +198,28 @@ export function interpret(brief, available) {
     out.place = place[1];
     text = text.replace(" " + place[0] + " ", " ");
   }
-  out.terms = text.split(" ").filter((s) => s && !fillers.has(s)).join(" ");
+  out.terms = [...text.split(" ").filter((s) => s && !fillers.has(s)), ...sites].join(" ");
   return out;
 }
 
-const aliasesByWord = { ai: "artificial intelligence", ml: "machine learning", iot: "internet of things",
-  saas: "software as a service", b2b: "business to business", b2c: "business to consumer" };
-const tokens = (s) => words(s).split(" ").filter(Boolean);
-const has = (row, token) => row.text.includes(" " + token + " ") ||
-  (Object.hasOwn(aliasesByWord, token) && row.text.includes(" " + aliasesByWord[token] + " "));
+function tokens(raw) {
+  const { sites, text } = parts(raw);
+  return [...text.split(" ").filter(Boolean), ...sites];
+}
+function has(row, token) {
+  if (token.includes(".")) return row.domain === token;
+  if (!Object.hasOwn(aliasesByWord, token)) return row.text.includes(" " + token + " ");
+  const evidence = row.sectorText ?? row.text;
+  return evidence.includes(" " + token + " ") || evidence.includes(" " + aliasesByWord[token] + " ");
+}
+function matchReason(row, terms) {
+  if (!terms.length) return "";
+  if (terms.includes(row.domain)) return "Exact domain · " + row.domain;
+  const relevant = row.topics.filter((t) => terms.some((term) => has({ text: " " + words(t) + " " }, term)));
+  if (relevant.length) return (row.source === "cordis" ? "Project topic" : "Matched topic") + " · " + relevant.join(", ");
+  if (terms.every((term) => has({ text: " " + words(row.name) + " " }, term))) return "Company name match";
+  return row.source === "cordis" ? "Match in company or project name" : "Match in record details";
+}
 
 export function search(rows, filters, now, sheet = null) {
   const today = day(now);
@@ -232,7 +271,7 @@ export function search(rows, filters, now, sheet = null) {
     const row = evidence[0];
     const segment = filters.segment || row.topics.find((t) =>
       terms.length && terms.every((q) => has({ text: " " + words(t) + " " }, q))) || row.topics[0] || "Other";
-    result.push({ id, row, segment, evidence });
+    result.push({ id, row, segment, evidence, reason: matchReason(row, terms) });
   }
   const nameOrder = (a, b) => byName(a.row.name, b.row.name) || byName(a.id, b.id);
   result.sort((a, b) => {

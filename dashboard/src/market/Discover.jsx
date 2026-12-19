@@ -110,6 +110,7 @@ function SignalCard({ company, selected, onToggle, sheet, now, disabled, badge }
         {selected ? "✓ Added" : "+ Add"}
       </button>
     </div>
+    {company.reason && <div className="mk-reason">{company.reason}</div>}
     <Evidence row={row} now={now} />
     {!!row.topics.length && <div className="mk-tags">
       {[segment, ...row.topics.filter((t) => t !== segment)].slice(0, 4).map((tag) => <span key={tag}>{tag}</span>)}
@@ -340,9 +341,10 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
     setRole(value); setPage(1); setRemote(null); setError(""); setBusy(true);
   }
   function apply(text) {
-    const wantsHiring = /\bhiring\b/i.test(text);
+    const wantsHiring = /(?:^|[\s,;])hiring(?=[\s,;:]|$)/i.test(text);
     const useHiring = !file && (hiring || wantsHiring);
-    const f = interpret(useHiring ? text.replace(/\b(hiring|remote|roles?)\b/gi, "") : text, useHiring && !hiring ? [] : locations);
+    const f = interpret(useHiring ? text.replace(/(?:^|[\s,;])(hiring|remote|roles?)(?=[\s,;:]|$)/gi, " ") : text,
+      useHiring && !hiring ? [] : locations);
     if ((!file && (f.min || f.max)) || ((file || tech || useHiring) && (f.small || f.window === "soon")) ||
         (tech && !useHiring && f.window)) {
       setNotice("Use the CSV for numeric team sizes. SME status and upcoming projects are available for EU projects only.");
@@ -389,7 +391,9 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
         {notice && <p className="notice" role="alert">{notice}</p>}
         <div id="mk-refine" hidden={!open}>
           <Filters source={source} filters={filters} refine={refine} locations={options} sheet={sheet} />
-          <p className="small muted">Search uses all keywords in the same record. AI, ML and IoT also match their full names. Review the filters above.</p>
+          <p className="small muted">Check the location and keywords above. All keywords must match one record. {tech || source === "cordis" ?
+            "AI, ML, IoT, SaaS, fintech, B2B and B2C need a matching source topic. Enter a full domain to find a website." :
+            "AI, ML, IoT, SaaS, fintech, B2B and B2C need support in the role, signal or industry."}</p>
         </div>
       </>}
     </div>
@@ -426,7 +430,7 @@ export default function Discover({ selected, onToggle, sheet, setSheet, now, onR
         </section>}
         {visible.slice(0, limit).map((company) => <SignalCard key={company.id} company={company}
           badge={history.diff?.badges.get(company.row.key)}
-          disabled={count >= 50} selected={selectedIds.has(company.id)} {...{ onToggle, sheet, now }} />)}
+          disabled={filters !== filtersUsed || count >= 50} selected={selectedIds.has(company.id)} {...{ onToggle, sheet, now }} />)}
         {limit < visible.length && <button className="btn mk-more" onClick={() => setLimit(limit + 24)}>Show more companies</button>}
         {hiring && remote?.more && !error && <button className="btn mk-more" disabled={busy}
           onClick={() => setPage(page + 1)}>Load more listings</button>}

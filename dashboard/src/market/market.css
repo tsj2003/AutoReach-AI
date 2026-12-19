@@ -137,6 +137,8 @@
 .mk-list h2 { font-variant-numeric: tabular-nums; font-size: clamp(1.35rem, 2vw, 1.65rem); }
 .mk-company { display: grid; gap: 14px; padding-block: 20px; }
 .mk-company[data-selected="true"] { border-color: var(--mark); }
+.mk-reason { color: var(--good); font-weight: 660; font-size: .9rem; }
+.mk-results[aria-busy="true"] .mk-list { opacity: .7; }
 .mk-company-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; }
 .mk-company-head .btn { min-width: 90px; flex-shrink: 0; }
 .mk-company-head h3 { font-size: 1.12rem; font-weight: 780; margin: 2px 0 0; letter-spacing: -.015em; }

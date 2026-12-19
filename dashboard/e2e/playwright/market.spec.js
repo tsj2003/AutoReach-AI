@@ -33,6 +33,19 @@ test("company discovery works anonymously, filters by real projects and opens ad
   const results = page.locator(".mk-company");
   await expect(results.first()).toBeVisible();
   await widths(page);
+  await button(page, "AI companies in Germany").click();
+  await expect(results.first().locator(".mk-reason")).toContainText(/Matched topic .*?\b(ai|artificial intelligence)\b/i);
+  await expect(page.locator(".mk-results")).toHaveAttribute("aria-busy", "false");
+  for (const card of await results.all()) {
+    await expect(card.locator(".mk-meta")).toContainText("Germany");
+    await expect(card.locator(".mk-reason")).toContainText(/\b(ai|artificial intelligence)\b/i);
+  }
+  await button(page, "Clear filters").click();
+  await page.getByLabel("Describe the companies").fill("hiring.ai");
+  await button(page, "Search").click();
+  await expect(button(page, "Tech")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Keywords", { exact: true })).toHaveValue("hiring.ai");
+  await button(page, "Clear filters").click();
   await button(page, "SaaS in the US").click();
   await expect(page.getByRole("combobox", { name: "Country" })).toHaveValue("United States");
   await expect(results.first()).toContainText("United States");
