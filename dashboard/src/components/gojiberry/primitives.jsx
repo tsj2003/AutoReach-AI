@@ -1,8 +1,7 @@
 import React from "react";
 import { Link } from "react-router-dom";
 
-/** Official Attainly lockup: coral/orange 3D rising-arrow mark + wordmark. */
-const ATTAINLY_LOGO_SRC = "/app/brand/attainly-logo.png";
+import ATTAINLY_LOGO_SRC from "../../brand/attainly-logo.png";
 
 function AttainlyLogoImage({ height = 24, alt = "Attainly", className = "", style = {} }) {
   return (
@@ -10,6 +9,7 @@ function AttainlyLogoImage({ height = 24, alt = "Attainly", className = "", styl
       src={ATTAINLY_LOGO_SRC}
       alt={alt}
       height={height}
+      width={Math.round(height * 382 / 146)}
       className={className}
       draggable={false}
       style={{

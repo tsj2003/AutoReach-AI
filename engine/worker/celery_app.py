@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import logging
 import os
+from threading import Lock
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from celery import Celery
+from celery.signals import worker_process_shutdown, worker_shutdown
 
 logger = logging.getLogger(__name__)
 
@@ -97,18 +99,68 @@ celery_app.conf.update(
 )
 
 
-def _build_runtime():
-    """Rebuild the engine runtime + services from env config inside a task."""
+# The Celery parent must never open connections or start a span processor for
+# each task. Share the engine in a child, never a transaction or task state.
+_resource_lock = Lock()
+_storage = None
+_telemetry_pid = None
+
+
+def _after_fork() -> None:
+    # A lock held by another parent thread cannot be released in the child.
+    global _resource_lock
+    _resource_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+def _dispose_storage(pid: int) -> None:
+    global _storage
+    if _storage is not None:
+        owner, _, (store, _, _) = _storage
+        _storage = None
+        # Inherited sockets belong to the parent. Never issue a close on them.
+        store._holder.engine.dispose(close=owner == pid)
+
+
+@worker_process_shutdown.connect
+@worker_shutdown.connect
+def _close_worker_storage(**kwargs) -> None:
+    with _resource_lock:
+        _dispose_storage(os.getpid())
+
+
+def _worker_storage(db_url: str):
+    global _storage, _telemetry_pid
+    from engine import open_storage
     from engine.telemetry.provider import setup_phoenix_telemetry_from_env
+
+    with _resource_lock:
+        pid = os.getpid()
+        if _telemetry_pid != pid:
+            setup_phoenix_telemetry_from_env()
+            _telemetry_pid = pid
+        if _storage is not None and _storage[:2] == (pid, db_url):
+            return _storage[2]
+        _dispose_storage(pid)
+        services = open_storage(db_url)
+        # Preserve independent in-memory SQLite databases in local runs.
+        if db_url.startswith(("postgres://", "postgresql://", "postgresql+")):
+            _storage = (pid, db_url, services)
+        return services
+
+
+def _build_runtime():
+    """Rebuild task-local adapters and runtime using process-local storage."""
     from engine import (
         AdapterRegistry, ConsoleEmailAdapter, EngineRuntime,
-        JsonFileTokenStore, OutboundAgentV1, RealGmailSendAdapter, open_storage,
+        JsonFileTokenStore, OutboundAgentV1, RealGmailSendAdapter,
     )
 
-    setup_phoenix_telemetry_from_env()
-
     db_url = os.getenv("DATABASE_URL") or os.getenv("AUTOREACH_DB", "sqlite:///autoreach_engine.db")
-    store, events, ledger = open_storage(db_url)
+    store, events, ledger = _worker_storage(db_url)
 
     # Choose adapter the same way the cockpit does.
     from engine.dispatch.linkedin_adapter import LinkedInVoyagerAdapter

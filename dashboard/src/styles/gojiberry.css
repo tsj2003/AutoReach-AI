@@ -22,9 +22,9 @@
   --gb-line-soft: #EAEAEA;
 
   /* Fonts */
-  --gb-font-sans: "Fustat", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --gb-font-sans: "Fustat Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --gb-font-mono: "DM Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --gb-font-body: "Inter", "Fustat", -apple-system, BlinkMacSystemFont, sans-serif;
+  --gb-font-body: var(--gb-font-sans);
 
   /* Override global app tokens to harmonize with Gojiberry */
   --bg: #F5F4F3;

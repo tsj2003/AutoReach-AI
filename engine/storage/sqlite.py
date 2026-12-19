@@ -742,47 +742,25 @@ class _EngineHolder:
             yield connection
 
 
-def _migrate_add_columns(engine: Engine) -> None:
-    """
-    Tiny additive-migration helper: add columns introduced after initial
-    release to existing databases. SQLAlchemy's create_all never alters
-    existing tables, so we ADD COLUMN by hand (idempotent, IF NOT EXISTS where
-    supported). Only nullable columns with no default are added this way.
-    """
-    from sqlalchemy import inspect as _inspect
-
-    inspector = _inspect(engine)
-    try:
-        existing_cols = {c["name"] for c in inspector.get_columns("tenants")}
-    except Exception:
-        return  # table not present yet (fresh create_all handles it)
-
-    if "trial_ends_at" not in existing_cols:
-        with engine.begin() as conn:
-            conn.exec_driver_sql(
-                "ALTER TABLE tenants ADD COLUMN trial_ends_at TIMESTAMP"
-            )
-
-    # create_all skips indexes on an existing table. Avoid DDL on normal worker startups.
+def _migrate_add_columns(conn: Connection) -> None:
+    """Upgrade old tables on the same connection that holds the startup lock."""
+    from sqlalchemy import inspect
     from sqlalchemy.schema import CreateIndex
+
+    inspector = inspect(conn)
+    if "trial_ends_at" not in {c["name"] for c in inspector.get_columns("tenants")}:
+        conn.exec_driver_sql("ALTER TABLE tenants ADD COLUMN trial_ends_at TIMESTAMP")
+
+    # create_all skips indexes on existing tables.
     for index in (*_cursor_indexes, _reply_lookup_index):
         if not inspector.has_index(index.table.name, index.name):
-            with engine.begin() as conn:
-                conn.execute(CreateIndex(index, if_not_exists=True))
+            conn.execute(CreateIndex(index, if_not_exists=True))
 
-    # Signal intelligence additive migrations
-    try:
-        connector_cols = {c["name"] for c in inspector.get_columns("signal_connector_state")}
-        if "tenant_id" not in connector_cols:
-            with engine.begin() as conn:
-                conn.exec_driver_sql(
-                    "ALTER TABLE signal_connector_state ADD COLUMN tenant_id VARCHAR"
-                )
-    except Exception:
-        pass
+    if "tenant_id" not in {c["name"] for c in inspector.get_columns("signal_connector_state")}:
+        conn.exec_driver_sql("ALTER TABLE signal_connector_state ADD COLUMN tenant_id VARCHAR")
 
 
-def _recover_historical_opt_outs(engine: Engine) -> None:
+def _recover_historical_opt_outs(c: Connection) -> None:
     """Populate the durable workspace list once, including stops mislabelled without a model.
 
     Store the time we discovered the suppression. Leave the original reply, label
@@ -791,47 +769,46 @@ def _recover_historical_opt_outs(engine: Engine) -> None:
     revision = "workspace-opt-outs-v1"
     p, r, e, s = prospects_table.c, replies_table.c, engagements_table.c, suppressions_table.c
     now = datetime.now(timezone.utc)
-    with engine.begin() as c:
-        if c.scalar(select(storage_revisions.c.name).where(storage_revisions.c.name == revision)):
-            return
-        insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
-        claim = insert(storage_revisions).values(name=revision, applied_at=now).on_conflict_do_nothing()
-        if not c.scalar(claim.returning(storage_revisions.c.name)):
-            return
-        owner = prospects_table.join(engagements_table, p.engagement_id == e.id)
-        scope = case((e.tenant_id.is_not(None), literal("workspace:") + e.tenant_id),
-                     else_=literal("campaign:") + e.id)
-        address = func.lower(func.trim(p.email))
-        usable = func.nullif(address, "").is_not(None)
-        historical = select(scope, address, literal(now)).select_from(owner).where(
-            usable, p.status == "unsubscribed",
-        )
-        c.execute(insert(suppressions_table).from_select(
-            ["scope", "address", "created_at"], historical,
-        ).on_conflict_do_nothing())
-        # No network or model. Read only the old reply fields needed for the decision.
-        linked = owner.join(replies_table, (r.engagement_id == p.engagement_id) & (r.prospect_id == p.id))
-        messages = select(scope, address, r.classification, r.snippet).select_from(linked).where(
-            usable, p.status != "unsubscribed",
-        )
-        with c.execute(messages.execution_options(yield_per=500)) as rows:
-            for batch in rows.partitions(500):
-                from engine.services.inbound import explicit_opt_out
-                recovered = [
-                    {"scope": target, "address": email, "created_at": now}
-                    for target, email, label, snippet in batch
-                    if label in {"unsubscribe", "do_not_contact"} or explicit_opt_out(snippet)
-                ]
-                if recovered:
-                    c.execute(insert(suppressions_table).on_conflict_do_nothing(), recovered)
-        # A second campaign may already have a draft for this address. Materialize
-        # the hold on all matching contacts so list views, dispatch and exports agree.
-        known = select(s.address).select_from(
-            engagements_table.join(suppressions_table, s.scope == scope),
-        ).where(e.id == p.engagement_id, s.address == address).correlate(prospects_table)
-        c.execute(prospects_table.update().where(
-            p.status.in_(("new", "sent", "contacted", "replied", "delivery_review")), known.exists(),
-        ).values(status="unsubscribed"))
+    if c.scalar(select(storage_revisions.c.name).where(storage_revisions.c.name == revision)):
+        return
+    insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+    claim = insert(storage_revisions).values(name=revision, applied_at=now).on_conflict_do_nothing()
+    if not c.scalar(claim.returning(storage_revisions.c.name)):
+        return
+    owner = prospects_table.join(engagements_table, p.engagement_id == e.id)
+    scope = case((e.tenant_id.is_not(None), literal("workspace:") + e.tenant_id),
+                 else_=literal("campaign:") + e.id)
+    address = func.lower(func.trim(p.email))
+    usable = func.nullif(address, "").is_not(None)
+    historical = select(scope, address, literal(now)).select_from(owner).where(
+        usable, p.status == "unsubscribed",
+    )
+    c.execute(insert(suppressions_table).from_select(
+        ["scope", "address", "created_at"], historical,
+    ).on_conflict_do_nothing())
+    # No network or model. Read only the old reply fields needed for the decision.
+    linked = owner.join(replies_table, (r.engagement_id == p.engagement_id) & (r.prospect_id == p.id))
+    messages = select(scope, address, r.classification, r.snippet).select_from(linked).where(
+        usable, p.status != "unsubscribed",
+    )
+    with c.execute(messages.execution_options(yield_per=500)) as rows:
+        for batch in rows.partitions(500):
+            from engine.services.inbound import explicit_opt_out
+            recovered = [
+                {"scope": target, "address": email, "created_at": now}
+                for target, email, label, snippet in batch
+                if label in {"unsubscribe", "do_not_contact"} or explicit_opt_out(snippet)
+            ]
+            if recovered:
+                c.execute(insert(suppressions_table).on_conflict_do_nothing(), recovered)
+    # A second campaign may already have a draft for this address. Materialize
+    # the hold on all matching contacts so list views, dispatch and exports agree.
+    known = select(s.address).select_from(
+        engagements_table.join(suppressions_table, s.scope == scope),
+    ).where(e.id == p.engagement_id, s.address == address).correlate(prospects_table)
+    c.execute(prospects_table.update().where(
+        p.status.in_(("new", "sent", "contacted", "replied", "delivery_review")), known.exists(),
+    ).values(status="unsubscribed"))
 
 
 def open_storage(url: str = "sqlite:///autoreach_engine.db") -> tuple[
@@ -879,23 +856,35 @@ def open_storage(url: str = "sqlite:///autoreach_engine.db") -> tuple[
             connect_args={"check_same_thread": False},
         )
     else:
-        # Postgres (or other server DB): connection pooling.
+        # Two connections per process, no burst pools. At 3 x 2 web workers
+        # and 2 x 2 Celery children, steady-state demand is bounded at 20.
         engine = create_engine(
             url,
             future=True,
-            pool_size=5,
-            max_overflow=10,
+            pool_size=2,
+            max_overflow=0,
+            pool_timeout=5,
             pool_recycle=300,
             pool_pre_ping=True,
+            connect_args={"connect_timeout": 5},
         )
 
-    metadata.create_all(engine)
-    _migrate_add_columns(engine)
-    _recover_historical_opt_outs(engine)
-    if is_sqlite:
+    try:
         with engine.begin() as conn:
-            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-            conn.exec_driver_sql("PRAGMA synchronous=NORMAL")
+            if conn.dialect.name == "postgresql":
+                # Serialize concurrent Gunicorn/Celery cold starts. This
+                # transaction owns the lock, DDL and one-time data recovery.
+                conn.exec_driver_sql("SELECT pg_advisory_xact_lock(1749152046, 1)")
+            metadata.create_all(conn)
+            _migrate_add_columns(conn)
+            _recover_historical_opt_outs(conn)
+        if is_sqlite:
+            with engine.begin() as conn:
+                conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+                conn.exec_driver_sql("PRAGMA synchronous=NORMAL")
+    except BaseException:
+        engine.dispose()
+        raise
     holder = _EngineHolder(engine)
     return (
         SqliteStore(holder),

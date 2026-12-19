@@ -10,6 +10,11 @@ Thumbs.db
 # Azure/local deployment session state
 .copilot-azure
 .azure-cli-local
+.azure
+docs
+tests
+AGENTS.md
+scripts/live_prod_hardcheck.py
 .do
 .ralph
 
@@ -53,6 +58,7 @@ env
 # Node dependencies and generated frontend output
 node_modules
 dashboard/node_modules
+cockpit/static/dashboard
 landing-page/node_modules
 dashboard/playwright-report
 dashboard/test-results

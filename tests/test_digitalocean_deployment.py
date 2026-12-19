@@ -50,7 +50,11 @@ def test_digitalocean_worker_and_beat_commands_are_production_safe():
 def test_dockerfile_builds_react_dashboard_for_digitalocean_image():
     dockerfile = Path("Dockerfile").read_text()
 
-    assert "nodejs npm" in dockerfile
-    assert "npm ci --prefix dashboard" in dockerfile
-    assert "npm run build --prefix dashboard" in dockerfile
-    assert "gunicorn" in dockerfile
+    frontend, runtime = dockerfile.split("FROM python:", 1)
+    assert "FROM node:" in frontend and "AS frontend" in frontend
+    assert "npm ci --prefix dashboard" in frontend
+    assert "npm run build --prefix dashboard" in frontend
+    assert "COPY --from=frontend /app/cockpit/static/dashboard/" in runtime
+    assert "COPY . ." not in runtime and "npm " not in runtime
+    assert "scripts/web_entrypoint.sh" in runtime
+    assert "exec gunicorn asgi:app" in Path("scripts/web_entrypoint.sh").read_text()

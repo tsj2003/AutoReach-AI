@@ -102,3 +102,4 @@ token*.json
 .copilot-azure/
 # Local Azure CLI profile/session state (tokens, subscription profile) — never commit.
 .azure-cli-local/
+.azure/

@@ -77,8 +77,14 @@ export async function apiFetch(path, options = {}, retry = true) {
     const refreshed = await refreshing;
     if (refreshed) return apiFetch(path, options, false);
     clearTokens();
-    window.location.href = "/app/login";
-    throw new Error("Session expired");
+    // Keep a public form open if the initial workspace check finishes while
+    // someone is typing. Navigating back to the same page discards their work.
+    if (!/^\/app\/(login|signup|landing)\/?$/.test(window.location.pathname)) {
+      window.location.replace("/app/login");
+    }
+    const expired = new Error("Session expired");
+    expired.status = 401;
+    throw expired;
   }
 
   if (!res.ok) {

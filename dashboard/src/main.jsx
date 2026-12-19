@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App.jsx";
 import { AuthProvider } from "./contexts/AuthContext.jsx";
+import "@fontsource-variable/fustat";
 import "./styles/index.css";
 import "./styles/gojiberry.css";
 import "./styles/workspace.css";

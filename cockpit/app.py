@@ -14,7 +14,7 @@ from pathlib import Path
 logger = logging.getLogger("cockpit.app")
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
@@ -437,27 +437,21 @@ def create_app(*, db_url: str | None = None) -> FastAPI:
     # client-side routes like /app/login fall back to index.html.
     dashboard_dist = STATIC_DIR / "dashboard"
     if dashboard_dist.exists():
+        from cockpit.dashboard import dashboard_response
+
         dashboard_root = dashboard_dist.resolve()
-        dashboard_index = dashboard_root / "index.html"
 
-        @app.get("/app", include_in_schema=False)
-        @app.get("/app/", include_in_schema=False)
-        def dashboard_index_route():
-            return FileResponse(dashboard_index)
+        @app.api_route("/app", methods=["GET", "HEAD"], include_in_schema=False)
+        def dashboard_index_route(request: Request):
+            return dashboard_response(request, dashboard_root)
 
-        @app.get("/app/{path:path}", include_in_schema=False)
-        def dashboard_spa_route(path: str):
-            requested = (dashboard_root / path).resolve()
-            if requested.is_file() and dashboard_root in requested.parents:
-                return FileResponse(requested)
-            return FileResponse(dashboard_index)
+        @app.api_route("/app/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+        def dashboard_spa_route(path: str, request: Request):
+            return dashboard_response(request, dashboard_root, path)
 
-        @app.get("/favicon.ico", include_in_schema=False)
-        def favicon():
-            icon = dashboard_root / "brand" / "attainly-icon.png"
-            if not icon.exists():
-                icon = dashboard_root / "brand" / "attainly-logo.png"
-            return FileResponse(icon if icon.exists() else dashboard_index)
+        @app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+        def favicon(request: Request):
+            return dashboard_response(request, dashboard_root, "brand/attainly-icon.png")
 
     @app.get("/healthz")
     def healthz():
@@ -467,17 +461,26 @@ def create_app(*, db_url: str | None = None) -> FastAPI:
             "email_adapter": email_adapter_info,
         }
 
+    @app.get("/healthz/ready", include_in_schema=False)
+    def web_readiness():
+        # Cheap ingress check. Redis or a slow Celery inspection must not
+        # evict a functioning web replica. /healthz stays independent of SQL.
+        from cockpit.services.readiness import database_connectivity_check
+
+        ok = database_connectivity_check(store).status == "PASS"
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 503, headers={"Cache-Control": "no-store"})
+
     @app.get("/readyz")
     def readyz(deep: bool = False):
         from cockpit.services.readiness import ProductionReadiness, runtime_dependency_checks
 
         extra_checks = runtime_dependency_checks(store=store, env=os.environ) if deep else None
         report = ProductionReadiness(env=os.environ).evaluate(extra_checks=extra_checks)
-        return {
+        return JSONResponse({
             "ok": report.is_production_ready,
             "missing_required": report.missing_required,
             "warning_count": report.warning_count,
-        }
+        }, status_code=200 if report.is_production_ready else 503, headers={"Cache-Control": "no-store"})
 
     @app.get("/adapter")
     def adapter_info():

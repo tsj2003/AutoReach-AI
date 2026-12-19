@@ -258,6 +258,7 @@ blockquote.message-copy { border-left: 3px solid #ff9157; padding: 8px 16px; bac
 .hero-copy .site-input { margin-top: 8px; }
 .hero-copy .site-input > * { min-height: 50px; }
 .hero-copy .small { margin-bottom: 0; }
+.hero-copy .handoff-link { margin-top: 18px; font-size: .95rem; }
 .preview-stage {
   padding: clamp(24px, 4.5vw, 60px) clamp(20px, 3.4vw, 44px); isolation: isolate;
   position: relative; min-width: 0; overflow: hidden; border-radius: 18px;

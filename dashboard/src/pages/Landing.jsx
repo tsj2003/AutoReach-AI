@@ -78,6 +78,7 @@ export default function Landing() {
             <p className="muted small">{user
               ? "Choose whether to read your website in the next step."
               : "7-day Pro trial. No card required. Connect Gmail before launch."}</p>
+            <p className="small handoff-link">Moving a client? <a href="/app/agency.html">Check opt-outs across exports</a> without signing in.</p>
           </section>
           <DraftPreview />
         </div>
