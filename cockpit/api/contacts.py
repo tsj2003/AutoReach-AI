@@ -49,6 +49,7 @@ def contacts_summary(
     return {
         "total": total,
         "with_email": with_email,
+        "market_campaign": bool((eng.metadata or {}).get("market")),
         "without_email": total - with_email,
         "people_discovery": discovery,
     }
@@ -92,6 +93,8 @@ def _prospect_to_dict(p):
         "phone_2": phone_fields.get("phone_2") or enr_fields.get("phone_2"),
         "phone_3": phone_fields.get("phone_3") or enr_fields.get("phone_3"),
         "email_verification": email_status,
+        "permission_source": research.get("permission_source") if research.get("market_key") else None,
+        "market_segment": research.get("market_segment") if research.get("market_key") else None,
         "email_provider": enrichment.get("provider_used") if email_status != "unknown" else None,
         "full_name": p.full_name, "company": p.company, "title": p.title,
         "linkedin_url": research.get("linkedin_url") or (p.raw or {}).get("linkedin_url"),

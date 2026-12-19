@@ -6,7 +6,10 @@ RUN npm ci --prefix dashboard --no-audit --no-fund
 COPY dashboard/ ./dashboard/
 RUN npm run build --prefix dashboard && \
     test -s cockpit/static/dashboard/agency.html && \
-    test -s cockpit/static/dashboard/handoff.html
+    test -s cockpit/static/dashboard/handoff.html && \
+    test -s cockpit/static/dashboard/market/technology.json && \
+    test -s cockpit/static/dashboard/market/cordis.json && \
+    test -s cockpit/static/dashboard/assets/Market-*.js
 
 FROM python:3.11-slim
 WORKDIR /app
@@ -31,6 +34,7 @@ USER 10001:10001
 RUN test -x /web_entrypoint.sh && \
     DATABASE_URL=sqlite:///:memory: AUTOREACH_DISABLE_TELEMETRY=1 LITELLM_LOCAL_MODEL_COST_MAP=True \
     python -c "import os, tempfile, asgi, celery_worker; from celery.beat import PersistentScheduler; \
+    from cockpit.api.market import _index, _technology; assert _index()[1] and _technology()['companies']; \
     app = celery_worker.celery_app; assert os.getuid() == 10001 and 'engine.tick_all_active' in app.tasks; \
     d = tempfile.TemporaryDirectory(dir='.'); scheduler = PersistentScheduler(app=app, schedule_filename=d.name + '/schedule'); \
     assert 'tick-all-active' in scheduler.schedule; scheduler.close(); d.cleanup()"

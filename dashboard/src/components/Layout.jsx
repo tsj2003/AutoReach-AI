@@ -9,6 +9,7 @@ export default function Layout() {
   const [menuOpen, setMenuOpen] = useState(false);
   const nav = [
     { to: "/", label: "Overview" },
+    { to: "/companies", label: "Find companies" },
     { to: "/campaigns", label: "Campaigns" },
     { to: "/operations/mailboxes", label: "Mailboxes" },
     ...(["owner", "admin"].includes(user?.role) ? [{ to: "/operations", label: "Operations" }] : []),

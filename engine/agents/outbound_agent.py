@@ -250,7 +250,8 @@ class OutboundAgentV1:
         sent_so_far, followups = context.sequence_progress(
             engagement.id, delays=delays, now=now, limit=batch,
         )
-        requires_approval = sent_so_far < threshold
+        market_campaign = bool((getattr(engagement, "metadata", None) or {}).get("market"))
+        requires_approval = market_campaign or sent_so_far < threshold
         sent_history = {p.id: count for p, count in followups}
         # The standard draft check is local. A configured provider key is not an instruction to spend.
         guardian = DeliverabilityGuardian()
@@ -382,7 +383,11 @@ class OutboundAgentV1:
                         _grounding_terms.append(_dom)
             _research_str = "; ".join(_evidence_summaries)
             icp_fact = ""
-            if _evidence_summaries:
+            if market_campaign:
+                # Only the operator's reviewed line. Never insert an internal
+                # segment brief or an unrelated public listing in the email.
+                icp_fact = str(_research.get("market_opening") or "")[:180]
+            elif _evidence_summaries:
                 icp_fact = _evidence_summaries[0][:180]
             elif (engagement.icp_description or "").strip():
                 icp_fact = (engagement.icp_description or "").strip().split(".")[0][:180]

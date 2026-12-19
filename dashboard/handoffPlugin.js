@@ -14,7 +14,7 @@ function render() {
     if (!page.includes(marker)) throw new Error("Missing checker slot " + slot);
     // Chromium cannot load an ES module blob worker from a file: page.
     // Only the public function exports used by Node tests need to be stripped.
-    const content = slot === "worker" ? read(file).replace(/^export (?=(?:async )?function )/gm, "") + "\n" + read("worker.js") : read(file);
+    const content = slot === "worker" ? read(file).replace(/^export (?=(?:async )?function\*? )/gm, "") + "\n" + read("worker.js") : read(file);
     if (/<\/(script|style)/i.test(content)) throw new Error("Unsafe closing tag in " + file);
     page = page.replace(marker, () => content);
   }

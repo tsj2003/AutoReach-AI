@@ -390,6 +390,8 @@ def get_campaign(
     pnl=Depends(get_pnl),
     events=Depends(get_events),
 ):
+    from engine.storage.market import market_report
+
     eng = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
     if not eng:
         raise HTTPException(404, "Campaign not found")
@@ -405,6 +407,7 @@ def get_campaign(
     ]
     return {
         **_eng_to_dict(eng, report),
+        "market": market_report(store, current_user.tenant_id, eng),
         "agents": [{"id": a.id, "runner_kind": a.runner_kind, "status": a.status, "config": dict(a.config)}
                    for a in store.list_agents(campaign_id)],
         "prospect_count": store.prospect_counts(campaign_id)[0],

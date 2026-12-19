@@ -69,7 +69,7 @@ async function verifySnapshot(text) {
 
 // Comma-delimited CSV with escaped quotes, embedded newlines, and CRLF, CR or LF.
 // Read one record at a time. Message bodies and names never enter the result.
-function* records(text) {
+export function* records(text) {
   let row = [], value = "", quoted = false, closed = false;
   for (let i = 0; i <= text.length; i++) {
     const c = text[i];

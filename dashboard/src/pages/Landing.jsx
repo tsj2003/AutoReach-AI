@@ -56,7 +56,7 @@ export default function Landing() {
         <Link to="/landing" aria-label="Attainly home"><AttainlyLogo size={47} /></Link>
         <nav aria-label="Main">
           <a className="jump" href="#workflow">How it works</a>
-          <a className="jump" href="#questions">Questions</a>
+          <Link className="jump" to="/companies">Find companies</Link>
           <Link to={user ? "/" : "/login"}>{user ? "Overview" : "Sign in"}</Link>
           <Link className="btn primary" to={start}>{action}</Link>
         </nav>
@@ -64,9 +64,13 @@ export default function Landing() {
       <main id="content">
         <div className="public-hero">
           <section className="hero-copy">
-            <p className="eyebrow">Email outreach with Gmail</p>
+            <p className="eyebrow">Company research and Gmail outreach</p>
             <h1>Write it once.<br /><span>Review every send.</span></h1>
-            <p>Turn your offer into an email sequence. Check each draft, respond to replies and track the meetings you book.</p>
+            <p>Find companies by industry, EU project or hiring activity. Match them with your contacts and track which segments lead to meetings.</p>
+            <div className="search-entry">
+              <Link className="btn" to="/companies">Find companies <span aria-hidden="true">→</span></Link>
+              <span className="muted small">No sign-in needed</span>
+            </div>
             <form onSubmit={begin}>
               <label htmlFor="start-site">Company website <span className="muted">(optional)</span></label>
               <div className="site-input">
@@ -84,15 +88,15 @@ export default function Landing() {
         </div>
         <section className="public-workflow" id="workflow">
           <p className="eyebrow">How it works</p>
-          <h2>From first draft to follow‑up</h2>
+          <h2>From company search to follow‑up</h2>
           <ol>
             <li>
-              <h3>Write the message</h3>
-              <p>Describe your audience and offer, or ask Attainly to read your company site. Edit the subject, email and follow-ups before you save.</p>
+              <h3>Choose an audience</h3>
+              <p>Compare segments, check the sources and make a shortlist. Save a search in your browser to spot changes when you return.</p>
             </li>
             <li>
-              <h3>Add your contacts</h3>
-              <p>Upload a CSV or add people one at a time. Review the imported contacts and make sure you have permission to email them.</p>
+              <h3>Prepare your message</h3>
+              <p>Match your CSV or add contacts you have permission to email. Edit the opening for each company, then save a paused campaign.</p>
             </li>
             <li>
               <h3>Review and send</h3>
@@ -106,6 +110,11 @@ export default function Landing() {
             <h2>Before you start</h2>
           </div>
           <div>
+            <details>
+              <summary>Where do the company matches come from?</summary>
+              <p>Search dated selections from Wikidata and the EU’s CORDIS database, recent remote roles from Himalayas or a CSV from your device. Check each source before using it. A listing alone tells you nothing about permission to email.</p>
+              <p>Company search works without buying contact data. You supply any people you choose to contact.</p>
+            </details>
             <details>
               <summary>What do I need to send email?</summary>
               <p>A Gmail account with permission to send mail and read replies, an eligible contact and a sending domain that passes launch checks. Google access can depend on your organization’s settings. Passing domain checks cannot guarantee inbox placement.</p>

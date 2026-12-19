@@ -7,6 +7,7 @@ import { useAuth } from "../contexts/AuthContext.jsx";
 import CampaignSteps from "../components/CampaignSteps.jsx";
 import LaunchChecks from "../components/LaunchChecks.jsx";
 import ApprovalQueue from "../components/ApprovalQueue.jsx";
+import MarketReport from "../components/MarketReport.jsx";
 
 function Brief({ campaign }) {
   const steps = (campaign.sequence || []).filter((s) => s.channel === "email");
@@ -199,6 +200,7 @@ export default function CampaignDetail() {
           </ul>
         </section>
       )}
+      {c.market && <MarketReport campaign={c} refresh={refresh} />}
       <div className="setup-grid">
         <Brief campaign={c} />
         {operator && !cancelled ? (

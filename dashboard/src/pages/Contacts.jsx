@@ -303,6 +303,10 @@ export default function Contacts() {
         <div role="alert" className="error">{loadError} <button className="btn" onClick={() => loadPage(null)}>Retry</button></div>
       )}
       {err && <div role="alert" className="error">{err}</div>}
+      {summary?.market_campaign && <p className="notice">
+        Use the <Link to={`/campaigns/${id}`}>campaign shortlist</Link> to link contacts to a segment.
+        Contacts added here stay outside the segment results.
+      </p>}
       {batchMsg && <div role="status" className="notice" style={{ marginBottom: 14 }}>{batchMsg}</div>}
 
       {/* Tabs: Campaign Contacts vs B2B Lead & Company Directory */}
@@ -414,8 +418,8 @@ export default function Contacts() {
                 <th>Name</th>
                 <th>Company</th>
                 <th>LinkedIn</th>
-                <th>Fit score</th>
-                <th>Signals</th>
+                <th>{summary?.market_campaign ? "Segment" : "Fit score"}</th>
+                <th>{summary?.market_campaign ? "Permission source" : "Signals"}</th>
                 <th>Status</th>
                 <th>Contact details</th>
               </tr>
@@ -458,6 +462,10 @@ export default function Contacts() {
                         <span className="muted">—</span>
                       )}
                     </td>
+                    {summary?.market_campaign ? <>
+                      <td>{p.market_segment || "Unlinked"}</td>
+                      <td>{p.permission_source || "Not recorded"}</td>
+                    </> : <>
                     <td>
                       <GradientPill variant="peach">{totalScore}</GradientPill>
                       <div className="muted small">
@@ -474,6 +482,7 @@ export default function Contacts() {
                         "—"
                       )}
                     </td>
+                    </>}
                     <td>
                       <span className={`pill pill-${p.status}`}>{p.status === "delivery_review" ? "Review delivery" : p.status}</span>
                     </td>

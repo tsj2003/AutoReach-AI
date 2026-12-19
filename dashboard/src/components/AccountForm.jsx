@@ -4,7 +4,7 @@ import { useAuth } from "../contexts/AuthContext.jsx";
 import { AttainlyLogo } from "./gojiberry/index.js";
 import SocialAuth from "./SocialAuth.jsx";
 
-export default function AccountForm({ creating = false }) {
+export default function AccountForm({ creating = false, companyFlow = false }) {
   const { user, login, signup, loading } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -12,7 +12,7 @@ export default function AccountForm({ creating = false }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const site = params.get("onboarding_website")?.trim();
-  const target = site ? `/explore?website=${encodeURIComponent(site)}` : creating ? "/explore" : "/";
+  const target = companyFlow ? "/companies" : site ? `/explore?website=${encodeURIComponent(site)}` : creating ? "/explore" : "/";
   const query = site ? `?onboarding_website=${encodeURIComponent(site)}` : "";
 
   async function submit(event) {
@@ -39,7 +39,7 @@ export default function AccountForm({ creating = false }) {
       <section className="auth-card">
         <Link className="auth-brand" to="/landing" aria-label="Attainly home"><AttainlyLogo size={39} /></Link>
         <h1 className="auth-title">{creating ? "Create your workspace" : "Welcome back"}</h1>
-        <p className="auth-sub">{site
+        <p className="auth-sub">{companyFlow ? "Return to your shortlist after signing in. Your file stays in this tab." : site
           ? `Next, choose whether to use ${site} to prepare your first message.`
           : creating ? "Start with a message. Add contacts when you’re ready." : "Sign in to your Attainly workspace."}</p>
         {error && <p className="error" role="alert">{error}</p>}
@@ -76,10 +76,11 @@ export default function AccountForm({ creating = false }) {
         </form>
         <SocialAuth onError={setError} target={target} />
         <p className="auth-foot">{creating ? (
-          <>Already have an account? <Link to={`/login${query}`}>Sign in</Link></>
+          <>Already have an account? <Link to={companyFlow ? "/companies?account=login" : `/login${query}`}>Sign in</Link></>
         ) : (
-          <>No account? <Link to={`/signup${query}`}>Create one</Link></>
+          <>No account? <Link to={companyFlow ? "/companies?account=signup" : `/signup${query}`}>Create one</Link></>
         )}</p>
+        {companyFlow && <p className="auth-foot"><Link to="/companies">Back to company search</Link></p>}
       </section>
     </main>
   );

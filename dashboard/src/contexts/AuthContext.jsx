@@ -72,9 +72,14 @@ export function AuthProvider({ children }) {
     return me;
   }
 
-  function logout() {
+  function expireSession() {
     clearTokens();
     setUser(null);
+    setUnavailable(false);
+  }
+
+  function logout() {
+    expireSession();
     window.location.href = "/app/login";
   }
 
@@ -94,7 +99,7 @@ export function AuthProvider({ children }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, signup, googleLogin, refreshUser, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, signup, googleLogin, refreshUser, logout, expireSession }}>
       {children}
     </AuthContext.Provider>
   );

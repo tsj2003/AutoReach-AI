@@ -79,7 +79,7 @@ export async function apiFetch(path, options = {}, retry = true) {
     clearTokens();
     // Keep a public form open if the initial workspace check finishes while
     // someone is typing. Navigating back to the same page discards their work.
-    if (!/^\/app\/(login|signup|landing)\/?$/.test(window.location.pathname)) {
+    if (!/^\/app\/(login|signup|landing|companies)\/?$/.test(window.location.pathname)) {
       window.location.replace("/app/login");
     }
     const expired = new Error("Session expired");

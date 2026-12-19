@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Component, lazy, Suspense, useEffect } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useAuth } from "./contexts/AuthContext.jsx";
 import Layout from "./components/Layout.jsx";
@@ -15,6 +15,22 @@ import Billing from "./pages/Billing.jsx";
 import OperationsOnboarding from "./pages/OperationsOnboarding.jsx";
 import Operations from "./pages/Operations.jsx";
 import Mailboxes from "./pages/Mailboxes.jsx";
+
+const Market = lazy(() => import("./market/Market.jsx"));
+
+class MarketBoundary extends Component {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <main className="center"><section className="card" role="alert">
+      <h1>Company search couldn’t open.</h1>
+      <p>Reload to get the latest version. Unsaved selections will be lost.</p>
+      <button className="btn primary" onClick={() => window.location.reload()}>Reload search</button>
+      <Link className="btn" to="/">Back to Attainly</Link>
+    </section></main>;
+  }
+}
 
 function Protected({ children }) {
   const { user, loading } = useAuth();
@@ -48,6 +64,9 @@ export default function App() {
       <Route path="/login" element={<Login />} />
       <Route path="/signup" element={<Signup />} />
       <Route path="/landing" element={<Landing />} />
+      <Route path="/companies" element={<MarketBoundary>
+        <Suspense fallback={<main className="center" role="status">Opening company search…</main>}><Market /></Suspense>
+      </MarketBoundary>} />
       <Route path="/" element={<Protected><Layout /></Protected>}>
         <Route index element={<Dashboard />} />
         <Route path="explore" element={<Explore />} />

@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
 _FINGERPRINT = re.compile(r"assets/[^/]+-[\w-]{8,}\.(?:css|js|woff2|png)")
-_TEXT = {".html", ".js", ".css", ".svg"}
+_TEXT = {".html", ".js", ".css", ".svg", ".json"}
 
 
 def _gzip_allowed(header: str) -> bool:
