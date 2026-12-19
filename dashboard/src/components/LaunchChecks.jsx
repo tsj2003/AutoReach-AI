@@ -7,7 +7,7 @@ const labels = {
   contactable_prospects: "Eligible contact",
   dns_preflight: "Sending domain",
   hitl_configured: "Approval required",
-  mailbox_ready: "Connected Gmail",
+  mailbox_ready: "Gmail permissions",
 };
 
 function CheckResult({ item }) {
@@ -20,7 +20,9 @@ function CheckResult({ item }) {
         <strong>{labels[item.key] || item.label}</strong>
         {!item.passed && <p className="muted small">{detail}</p>}
       </div>
-      <span className={item.passed ? "check-pass" : "check-fail"}>{item.passed ? "Ready" : "Action needed"}</span>
+      <span className={item.passed ? "check-pass" : "check-fail"}>
+        {!item.passed ? "Action needed" : item.key === "mailbox_ready" ? "On file" : "Ready"}
+      </span>
     </li>
   );
 }
@@ -84,6 +86,7 @@ export default function LaunchChecks({ campaign, mail, checks, run, busy, refres
       )}
       {Boolean(domains.length) && (
         <>
+          <p className="muted small">Saved permissions can expire. <Link to={`/operations/mailboxes?campaign=${encodeURIComponent(id)}`}>Check Google access</Link> before sending.</p>
           <label htmlFor="launch-domain">Sending domain</label>
           <div className="site-input">
             <select id="launch-domain" value={domain} disabled={busy}

@@ -14,6 +14,28 @@ function callbackError(code) {
   return "Couldn’t confirm the Gmail connection. Try again and allow access to send mail and read replies.";
 }
 
+function accessMessage({ gmail, calendar }) {
+  if (gmail === "disabled") return "Ask your administrator to enable the Gmail API in Google Cloud.";
+  if (gmail !== "verified") return "Gmail access could not be verified. Retry or reconnect this account. Calendar was not checked.";
+  if (calendar === "verified") return "Google Calendar availability verified.";
+  if (calendar === "disabled") return "Ask your administrator to enable the Google Calendar API in the Google Cloud project used for Gmail.";
+  if (calendar === "permission_required") return "Reconnect Gmail and allow Calendar availability and event access.";
+  return "Calendar availability could not be verified. Try again.";
+}
+
+function AccessResult({ data }) {
+  if (data.error) return <p className="error" role="alert">{data.error}</p>;
+  const gmail = data.gmail === "verified";
+  const calendar = gmail && data.calendar === "verified";
+  return (
+    <div className={calendar ? "notice notice-good" : "notice"} role="status">
+      {gmail && <strong>Gmail address verified. </strong>}
+      {accessMessage(data)}
+      <div className="small">Checked {new Date(data.checked_at).toLocaleString()}. No email sent or event created.</div>
+    </div>
+  );
+}
+
 // The Google redirect returns to the mailbox list. Save only the campaign ID
 // for this workspace and tab. The return path is always a local route.
 function returnCampaign(params) {
@@ -33,18 +55,20 @@ export default function Mailboxes() {
   const [back] = useState(() => returnCampaign(params));
   const mail = useResource("/api/mailboxes");
   const [busy, setBusy] = useState("");
+  const [access, setAccess] = useState(null);
   const code = params.get("error") || params.get("oauth_error");
   const [error, setError] = useState(() => code ? callbackError(code) : "");
   const [notice, setNotice] = useState(() => {
     if (code || params.get("connected") !== "1") return "";
     if (params.get("warning") === "missing_refresh_token") return "Google didn’t grant ongoing access. Reconnect Gmail and approve the requested permissions.";
-    return "Back from Google. Check the account and readiness below before starting a campaign.";
+    return "Back from Google. Review the saved permissions for this account.";
   });
   const rows = mail.data || [];
   const showCheck = user?.role === "owner" && rows.length > 0;
   const check = useResource(showCheck ? "/api/mailbox-check" : null);
   const disabled = Boolean(busy) || mail.loading;
   function refresh() {
+    setAccess(null);
     mail.refresh();
     check.refresh();
   }
@@ -52,6 +76,7 @@ export default function Mailboxes() {
   async function run(action, operation) {
     if (disabled) return;
     setBusy(action);
+    setAccess(null);
     setNotice("");
     setError("");
     try {
@@ -60,6 +85,23 @@ export default function Mailboxes() {
       if (action !== "connect") refresh();
     } catch (e) {
       setError(e.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function verify(m) {
+    if (disabled) return;
+    setBusy("access-" + m.id);
+    setAccess(null);
+    setNotice("");
+    setError("");
+    try {
+      const result = await api.post("/api/mailbox-check/access", { sender_id: m.id });
+      if (result?.sender_id !== m.id || !Number.isFinite(Date.parse(result.checked_at))) throw new Error();
+      setAccess(result);
+    } catch (e) {
+      setAccess({ sender_id: m.id, error: e.status && e.status < 500 ? e.message : "Couldn’t check Google access. Try again." });
     } finally {
       setBusy("");
     }
@@ -124,13 +166,25 @@ export default function Mailboxes() {
         <article className="card mailbox" key={m.id}>
           <div className="section-head">
             <h2>{m.email_address}</h2>
-            <span className={m.ready_for_campaign ? "check-pass" : "check-fail"}>
-              {m.ready_for_campaign ? "Ready for campaign checks" : m.status === "paused" ? "Paused" : "Reconnect required"}
+            <span className={m.ready_for_campaign ? "muted" : "check-fail"}>
+              {m.ready_for_campaign ? "Gmail permissions saved" : m.status === "paused" ? "Paused" : "Reconnect required"}
             </span>
           </div>
           <p>{m.provider} · {m.status} · {m.emails_sent_today ?? "—"} of {m.max_emails_per_day ?? "—"} sent today</p>
           {!m.ready_for_campaign && m.status !== "paused" && (
             <p className="notice">Reconnect this account and grant permission to send messages and read replies.</p>
+          )}
+          {check.data?.live && check.data.senders.includes(m.id) && !check.error && !mail.error && (
+            <div className="mailbox-access">
+              <div className="actions">
+                <button className="btn" disabled={disabled || check.loading} onClick={() => verify(m)}
+                  aria-label={`Check Google access for ${m.email_address}`}>
+                  {busy === "access-" + m.id ? "Checking Google…" : "Check Google access"}
+                </button>
+                <span className="muted small">Verify the Gmail address and Calendar availability without sending anything.</span>
+              </div>
+              {access?.sender_id === m.id && <AccessResult data={access} />}
+            </div>
           )}
           <div className="actions">
             {m.provider === "gmail" && (

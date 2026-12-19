@@ -12,6 +12,7 @@ from engine.services.csv_ingest import EMAIL_RE
 
 
 def mailbox_ready_for_campaign(mailbox) -> bool:
+    """Saved configuration only. Google may have revoked or expired a grant."""
     info = mailbox.credentials_json or {}
     return (
         mailbox.status == "active"
@@ -136,10 +137,10 @@ class PilotLaunchChecklist:
             ]
         return LaunchChecklistItem(
             key="mailbox_ready",
-            label="Mailbox connected",
+            label="Saved Gmail permissions",
             passed=bool(usable),
             detail=(
-                f"{len(usable)} usable mailbox connection(s)."
+                f"{len(usable)} active mailbox(es) with permissions on file. Check Google access before sending."
                 if usable else "Connect active Gmail with permission to send and read replies on the checked domain."
             ),
         )

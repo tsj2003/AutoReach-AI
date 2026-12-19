@@ -103,7 +103,9 @@ export default function MailboxCheck({ resource, rows, disabled, setBusy, refres
         setNotice(result.notice || "");
       }
     } catch (e) {
-      setIssue(e.status && e.status < 500 ? e.message : "Connection interrupted. Check the saved result below and verify Gmail or Calendar before taking another action.");
+      if (e.status && e.status < 500) setIssue(e.message);
+      else if (action === "times") setIssue("Calendar availability could not be checked. No invitation was requested. Try again.");
+      else setIssue("Connection interrupted. Check the saved result below and verify Gmail or Calendar before taking another action.");
     } finally {
       if (action !== "times") refresh();
       setBusy("");
@@ -136,7 +138,7 @@ export default function MailboxCheck({ resource, rows, disabled, setBusy, refres
       {check.replied && <p className="check-pass">Reply found in the original thread</p>}
       {check.triage && <p>
         {check.triage === "model" ? "AI classification" : check.triage === "fallback" ? "AI unavailable · local review" : "Local review"}
-        {" · "}{check.classification?.replaceAll("_", " ")}{check.draft_ready ? " · Draft generated" : ""} · No reply sent
+        {" · "}{check.classification?.replaceAll("_", " ")}{check.draft_ready ? " · Draft generated for this test only" : ""} · No reply sent
       </p>}
       {state === "review" && <p>The reply did not match the requested line. No invitation will be sent.</p>}
       {state === "replied" && <>

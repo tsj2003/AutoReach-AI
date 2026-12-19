@@ -15,6 +15,8 @@ test("owner can verify one round trip and recover a lost response on a phone", a
   const summary = { day: "2026-12-19", live: true, can_start: true, senders: ["0"], recipients: ["0", "1"],
     check: null, body: "A one-time test.", reply: "Test reply." };
   const at = "2030-02-05T11:00:00+00:00";
+  let access = {sender_id: "0", gmail: "unverified", calendar: "not_checked", checked_at: at};
+  let timeFailure = 503;
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -30,6 +32,10 @@ test("owner can verify one round trip and recover a lost response on a phone", a
     const action = url.pathname.split("/").at(-1);
     calls.push(action);
     const payload = request.postDataJSON();
+    if (action === "access") {
+      expect(payload).toEqual({sender_id: "0"});
+      return route.fulfill({json: access});
+    }
     if (action === "send") {
       expect(payload).toEqual({ day: summary.day, sender_id: "0", recipient_id: "1", confirmed: true });
       summary.check = { id: "mck_test", sender_id: "0", recipient_id: "1", state: "sent", accepted: true, replied: false,
@@ -40,7 +46,12 @@ test("owner can verify one round trip and recover a lost response on a phone", a
     }
     if (action === "reply") Object.assign(summary.check, {state: "replied", replied: true, classification: "interested",
       triage: "model", draft_ready: true});
-    if (action === "times") return route.fulfill({ json: {slots: [{start_iso: at}]} });
+    if (action === "times") {
+      if (timeFailure) return route.fulfill({status: timeFailure, json: {detail: timeFailure === 409
+        ? "Ask your administrator to enable the Google Calendar API in the Google Cloud project used for Gmail."
+        : "untrusted-provider-error"}});
+      return route.fulfill({ json: {slots: [{start_iso: at}]} });
+    }
     if (action === "invite") {
       expect(payload).toEqual({start_iso: at, timezone: expect.any(String), confirmed: true});
       Object.assign(summary.check, {state: "invited", calendar_start: at});
@@ -70,6 +81,27 @@ test("owner can verify one round trip and recover a lost response on a phone", a
   await expect(page.getByLabel("Send from")).toHaveValue("0");
   await expect(page.getByLabel("Receive in")).toHaveValue("1");
   await expect(button("Send one test email")).toBeDisabled();
+  await expect(page.getByText("Gmail permissions saved")).toBeVisible();
+  const verify = page.getByRole("button", {name: /^Check Google access for /});
+  await expect(verify).toHaveCount(1);
+  await expect(verify).toHaveAccessibleName("Check Google access for " + mailboxes[0].email_address);
+  expect(calls).toEqual([]);
+  await verify.click();
+  await expect(page.getByText(/Calendar was not checked/)).toBeVisible();
+  access = {...access, gmail: "verified", calendar: "disabled"};
+  await verify.click();
+  await expect(page.getByText(/enable the Google Calendar API/)).toBeVisible();
+  access = {...access, calendar: "permission_required"};
+  await verify.click();
+  await expect(page.getByText(/allow Calendar availability/)).toBeVisible();
+  access = {...access, calendar: "verified"};
+  await verify.click();
+  await expect(page.getByText(/Google Calendar availability verified/)).toBeVisible();
+  await expect(page.getByText(/No email sent or event created/)).toBeVisible();
+  await expect(button("Send one test email")).toBeDisabled();
+  await fits();
+  await button("Refresh result").click();
+  await expect(page.getByText(/Google Calendar availability verified/)).toHaveCount(0);
   await page.getByText("Preview the test email").click();
   await expect(page.getByText(summary.body)).toBeVisible();
   await fits();
@@ -83,6 +115,14 @@ test("owner can verify one round trip and recover a lost response on a phone", a
   await button("Check for test reply").click();
   await expect(page.getByText(/AI classification · interested/)).toBeVisible();
   await button("Find available times").click();
+  await expect(page.getByText(/No invitation was requested/)).toBeVisible();
+  await expect(page.getByText(/untrusted-provider-error/)).toHaveCount(0);
+  timeFailure = 409;
+  await button("Find available times").click();
+  await expect(page.getByText(/enable the Google Calendar API/)).toBeVisible();
+  await expect(button("Send temporary invite")).toHaveCount(0);
+  timeFailure = null;
+  await button("Find available times").click();
   await expect(button("Send temporary invite")).toHaveCount(0);
   await page.locator(".mail-check [aria-pressed=false]").click();
   await fits();
@@ -92,7 +132,11 @@ test("owner can verify one round trip and recover a lost response on a phone", a
   await button("Cancel test event").click();
   await expect(page.getByText("Test event removed")).toBeVisible();
   await expect(button("Cancel test event")).toHaveCount(0);
+  await verify.click();
+  await expect(page.getByText(/Google Calendar availability verified/)).toBeVisible();
+  await expect(page.getByText("Test event removed")).toBeVisible();
+  await expect(button("Send one test email")).toHaveCount(0);
   await expect(button("Resume")).toBeVisible();
   expect(faults).toEqual([]);
-  expect(calls).toEqual(["send","reply","times","invite","verify","cancel"]);
+  expect(calls).toEqual(["access","access","access","access","send","reply","times","times","times","invite","verify","cancel","access"]);
 });

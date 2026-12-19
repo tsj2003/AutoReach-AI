@@ -218,6 +218,110 @@ def _slots(lab, segment):
     return {"start_iso": result.json()["slots"][0]["start_iso"], "confirmed": True, "timezone": "Asia/Kolkata"}
 
 
+def _service_disabled(reason="accessNotConfigured", key="errors"):
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+    import json
+    error = {"message": "private-provider-info", key: [{"reason": reason, "domain": "usageLimits"}]}
+    return HttpError(Response({"status": "403"}), json.dumps({"error": error}).encode())
+
+
+def test_access_uses_profile_and_one_minute_of_availability_without_a_send(lab, google, monkeypatch):
+    calls = []
+
+    def availability(*, body):
+        calls.append(body)
+        return _Request(lambda: {"calendars": {"primary": {"busy": [
+            {"start": body["timeMin"], "end": body["timeMax"]},
+        ]}}})
+
+    monkeypatch.setattr(google, "freebusy", lambda: SimpleNamespace(query=availability))
+    lab.store.save_mailbox(replace(lab.other, status="revoked"))
+    before = lab.store.get_mailbox(lab.sender.id)
+    response = lab.c.post(PATH+"/access", json={"sender_id": lab.sender.id})
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    data = response.json()
+    assert set(data) == {"sender_id", "gmail", "calendar", "checked_at"}
+    assert data["sender_id"] == lab.sender.id and data["gmail"] == data["calendar"] == "verified"
+    assert datetime.fromisoformat(data["checked_at"]).tzinfo
+    body, = calls
+    assert body["items"] == [{"id": "primary"}] and body["timeZone"] == "UTC"
+    duration = datetime.fromisoformat(body["timeMax"]) - datetime.fromisoformat(body["timeMin"])
+    assert duration.total_seconds() == 60
+    assert not (google.read or google.inserts or google.sent or google.deletes)
+    assert lab.store.get_mailbox(lab.sender.id) == before
+    assert lab.c.get(PATH).json()["check"] is None
+
+
+def test_access_is_manual_only_on_an_active_sender(lab, google, monkeypatch):
+    url = PATH+"/access"
+    sender = {"sender_id": lab.sender.id}
+    monkeypatch.setattr(google, "getProfile", lambda **kw: pytest.fail("unexpected Google request"))
+    assert lab.c.get(PATH).status_code == 200
+    assert lab.c.post(url, json={**sender, "to": lab.other.email_address}).status_code == 422
+    assert lab.c.post(url, json={"sender_id": lab.other.id}).status_code == 409
+    with monkeypatch.context() as patch:
+        patch.setenv("AUTOREACH_GMAIL_DRY_RUN", "1")
+        assert lab.c.post(url, json=sender).status_code == 409
+    lab.store.save_mailbox(replace(lab.sender, user_id="different-owner"))
+    assert lab.c.post(url, json=sender).status_code == 409
+    lab.store.save_mailbox(lab.sender)
+    lab.store.save_user(replace(lab.store.get_user(lab.user), role="member"))
+    assert lab.c.post(url, json=sender).status_code == 403
+
+
+def test_gmail_failure_does_not_check_calendar_or_mutate_connection(lab, google, monkeypatch):
+    monkeypatch.setattr(google, "freebusy", lambda: pytest.fail("Calendar must wait for a matching Gmail profile"))
+    google.profile = "changed@example.test"
+    data = lab.c.post(PATH+"/access", json={"sender_id": lab.sender.id}).json()
+    assert data["gmail"] == "unverified" and data["calendar"] == "not_checked"
+    google.profile = lab.sender.email_address
+    info = {**lab.sender.credentials_json, "scopes": [s for s in GOOGLE_MAILBOX_SCOPES if "calendar" not in s]}
+    lab.store.save_mailbox(replace(lab.sender, credentials_json=info))
+    data = lab.c.post(PATH+"/access", json={"sender_id": lab.sender.id}).json()
+    assert data["gmail"] == "verified" and data["calendar"] == "permission_required"
+    assert lab.store.get_mailbox(lab.sender.id).status == "active"
+    assert not google.sent
+
+
+def test_disabled_gmail_only_returns_a_sanitized_owner_result(lab, google, monkeypatch):
+    def disabled(**kw):
+        raise _service_disabled()
+
+    monkeypatch.setattr(google, "getProfile", disabled)
+    response = lab.c.post(PATH+"/access", json={"sender_id": lab.sender.id})
+    assert response.status_code == 200
+    assert response.json()["gmail"] == "disabled" and response.json()["calendar"] == "not_checked"
+    assert "private-provider-info" not in response.text
+    assert not (google.sent or google.read or google.inserts or google.deletes)
+
+
+@pytest.mark.parametrize("reason,key,expected", [
+    ("accessNotConfigured", "errors", "disabled"),
+    ("SERVICE_DISABLED", "details", "disabled"),
+    ("quotaExceeded", "errors", "unverified"),
+])
+def test_disabled_calendar_distinct_from_other_errors(lab, google, monkeypatch, reason, key, expected):
+    def unavailable():
+        raise _service_disabled(reason, key)
+
+    monkeypatch.setattr(google, "freebusy", unavailable)
+    result = lab.c.post(PATH+"/access", json={"sender_id": lab.sender.id})
+    assert result.status_code == 200 and "private-provider-info" not in result.text
+    assert result.json()["gmail"] == "verified" and result.json()["calendar"] == expected
+    assert not google.sent
+    path = _send(lab)
+    google.set_reply()
+    lab.c.post(path+"/reply", json={}).raise_for_status()
+    times = lab.c.post(path+"/times", json={"timezone": "Asia/Calcutta"})
+    assert times.status_code == (409 if expected == "disabled" else 503)
+    assert ("enable the Google Calendar API" in times.text) == (expected == "disabled")
+    assert "private-provider-info" not in times.text
+    assert lab.c.get(PATH).json()["check"]["state"] == "replied"
+    assert not google.inserts
+
+
 def test_check_round_trip_isolated_and_replay_safe(lab, google):
     from engine.services.mailbox_check import BODY
     path = _send(lab)
@@ -239,6 +343,11 @@ def test_check_round_trip_isolated_and_replay_safe(lab, google):
     assert lab.c.post(path+"/cancel", json={"confirmed": True, "event_id": "other"}).status_code == 422
     assert lab.c.post(path+"/cancel", json={"confirmed": True}).json()["check"]["state"] == "cancelled"
     assert lab.c.post(path+"/cancel", json={"confirmed": True}).status_code == 409
+    before = lab.c.get(PATH).json()["check"]
+    reads = len(google.read)
+    assert lab.c.post(PATH+"/access", json={"sender_id": lab.sender.id}).json()["calendar"] == "verified"
+    assert lab.c.get(PATH).json()["check"] == before
+    assert len(google.read) == reads
     assert len(google.sent) == len(google.deletes) == len(google.inserts) == 1
     assert lab.store.get_mailbox(lab.sender.id).emails_sent_today == 1
     assert lab.store.get_mailbox(lab.other.id).status == "paused"

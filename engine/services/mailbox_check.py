@@ -11,12 +11,13 @@ from datetime import datetime, timezone
 from engine.adapters.db_token_store import DbTokenStore
 from engine.adapters.email_gmail_real import GmailMailer
 from engine.adapters.gmail_token_store import gmail_credentials_are_sendable
-from engine.adapters.google_scopes import has_campaign_scopes
+from engine.adapters.google_scopes import google_api_disabled, has_calendar_scopes, has_campaign_scopes
 from engine.core.types import EventKind, Job, JobKind
 from engine.llm.classifier import classify_and_draft
 from engine.llm.factory import build_llm_client
 from engine.llm.metering import record_draft_cost
 from engine.policies.rate_limiter import RateLimitDecision
+from engine.services.google_calendar import CalendarApiDisabled, verify_calendar_availability
 from engine.services.inbound import address, delivery_status, header, local_classification, visible_reply
 from engine.services.mailbox_health import MailboxHealthMonitor
 from engine.services.reply_detector import read_thread_metadata
@@ -184,6 +185,32 @@ class MailboxCheck:
             return _gmail(credentials, sender), credentials
         except Exception as exc:
             raise CheckError("Gmail access could not be verified. Reconnect the sender.") from exc
+
+    def access(self, sender_id):
+        """Owner-initiated checks never change the connection or consume a send slot."""
+        sender = self.store.get_mailbox(sender_id)
+        if not _live() or not _owned(sender, self.user) or not _ready(sender):
+            raise CheckError("Choose one of your active Gmail senders while live checks are enabled.")
+        gmail, calendar = "unverified", "not_checked"
+        try:
+            _, creds = self.gmail(sender)
+        except CheckError as exc:
+            if google_api_disabled(exc.__cause__):
+                gmail = "disabled"
+        else:
+            gmail = "verified"
+            if not has_calendar_scopes(sender.credentials_json.get("scopes")):
+                calendar = "permission_required"
+            else:
+                try:
+                    verify_calendar_availability(creds)
+                    calendar = "verified"
+                except CalendarApiDisabled:
+                    calendar = "disabled"
+                except Exception:
+                    calendar = "unverified"
+        return dict(sender_id=sender.id, gmail=gmail, calendar=calendar,
+                    checked_at=datetime.now(timezone.utc).isoformat())
 
     def read_reply(self, check_id):
         row, (sender, recipient) = self.current(check_id, "sent")

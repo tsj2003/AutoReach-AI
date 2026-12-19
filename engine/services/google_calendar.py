@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from engine.adapters.db_token_store import DbTokenStore
 from engine.adapters.gmail_token_store import gmail_credentials_are_sendable
-from engine.adapters.google_scopes import has_calendar_scopes, normalize_scopes
+from engine.adapters.google_scopes import google_api_disabled, has_calendar_scopes, normalize_scopes
 from engine.auth.mailbox_models import Mailbox
 
 
@@ -26,6 +26,10 @@ class CalendarNotConnected(RuntimeError):
 
 class CalendarApiError(RuntimeError):
     """Google Calendar API call failed."""
+
+
+class CalendarApiDisabled(CalendarApiError):
+    """The Google project does not have the Calendar API enabled."""
 
 
 class CalendarOutcomeUnknown(CalendarApiError):
@@ -154,7 +158,18 @@ def _busy_ranges(service, start: datetime, end: datetime, timezone_name: str):
             ranges.append((left, right))
         return ranges
     except Exception as exc:
+        if google_api_disabled(exc):
+            raise CalendarApiDisabled(
+                "Ask your administrator to enable the Google Calendar API in the Google Cloud project "
+                "used for Gmail. Then check available times again."
+            ) from exc
         raise CalendarApiError("Calendar availability could not be verified. Try again.") from exc
+
+
+def verify_calendar_availability(creds) -> None:
+    """Probe one minute on the primary calendar. Discard busy times and never list events."""
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    _busy_ranges(_build_calendar_service(creds), start, start + timedelta(minutes=1), "UTC")
 
 
 class GoogleCalendarService:

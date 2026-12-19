@@ -8,6 +8,7 @@ re-consent via POST /api/calendar/connect/start.
 
 from __future__ import annotations
 
+import json
 import os
 
 GMAIL_SEND = "https://www.googleapis.com/auth/gmail.send"
@@ -30,6 +31,27 @@ GOOGLE_MAILBOX_SCOPES: list[str] = [
     USERINFO_EMAIL,
     USERINFO_PROFILE,
 ]
+
+
+def google_api_disabled(exc: Exception) -> bool:
+    """Recognize Google's two structured service-configuration errors only."""
+    if getattr(getattr(exc, "resp", None), "status", None) != 403:
+        return False
+    try:
+        payload = json.loads(getattr(exc, "content", b""))
+    except (ValueError, TypeError):
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return False
+    for key in ("errors", "details"):
+        entries = error.get(key)
+        if isinstance(entries, list) and any(
+            isinstance(item, dict) and item.get("reason") in ("accessNotConfigured", "SERVICE_DISABLED")
+            for item in entries
+        ):
+            return True
+    return False
 
 
 def relax_oauthlib_token_scope() -> None:

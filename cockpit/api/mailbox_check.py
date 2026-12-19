@@ -5,9 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from cockpit.api.deps import get_current_user, get_events, get_ledger, get_store
+from cockpit.api.ratelimit import rate_limit
 from engine.auth import CurrentUser
 from engine.services import check_calendar
-from engine.services.google_calendar import CalendarApiError, CalendarInputError, CalendarNotConnected, CalendarSlotUnavailable
+from engine.services.google_calendar import (
+    CalendarApiDisabled, CalendarApiError, CalendarInputError, CalendarNotConnected, CalendarSlotUnavailable,
+)
 from engine.services.mailbox_check import CheckError, MailboxCheck
 
 router = APIRouter(prefix="/api/mailbox-check", tags=["mailboxes"])
@@ -29,6 +32,10 @@ class Action(BaseModel):
 
 class Confirmed(Action):
     confirmed: StrictBool
+
+
+class Access(Action):
+    sender_id: str = Field(min_length=1, max_length=128)
 
 
 class Send(Confirmed):
@@ -53,7 +60,7 @@ def boundary():
         raise HTTPException(409, str(exc)) from exc
     except CalendarNotConnected as exc:
         raise HTTPException(409, "Reconnect the sending Gmail account with Google Calendar access.") from exc
-    except (CalendarInputError, CalendarSlotUnavailable) as exc:
+    except (CalendarInputError, CalendarSlotUnavailable, CalendarApiDisabled) as exc:
         raise HTTPException(409, str(exc)) from exc
     except CalendarApiError as exc:
         raise HTTPException(503, str(exc)) from exc
@@ -67,6 +74,12 @@ def require_confirmed(body):
 @router.get("")
 def status(check=Depends(service)):
     return check.summary()
+
+
+@router.post("/access", dependencies=[Depends(rate_limit("mailbox-access", limit=30, window_seconds=300))])
+def access(body: Access, check=Depends(service)):
+    with boundary():
+        return check.access(body.sender_id)
 
 
 @router.post("/send")
