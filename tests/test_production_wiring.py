@@ -8,9 +8,9 @@ FERNET_KEY = "EFONWtQiHXh-5vpx9TVH0qCuVCkqUgJutdYjRM3J_iE="
 
 
 def test_postgres_scheme_rewrite(monkeypatch):
-    """open_storage rewrites postgres:// → postgresql:// (Render/Heroku quirk).
-    We can't connect to a real PG here, so we assert the engine URL is rewritten
-    by intercepting create_engine."""
+    """Keep connection details intact when normalizing the scheme and selecting a driver."""
+    import sys
+    from types import ModuleType
     import engine.storage.sqlite as mod
 
     captured = {}
@@ -23,8 +23,20 @@ def test_postgres_scheme_rewrite(monkeypatch):
                            connect_args={"check_same_thread": False})
 
     monkeypatch.setattr(mod, "create_engine", fake_create)
-    mod.open_storage("postgres://user:pass@host:5432/db")
-    assert captured["url"].startswith("postgresql://")
+    # Pin both driver conditions so this test covers the same cases in every environment.
+    # The disposable PostgreSQL pilot separately checks a real v3 connection.
+    suffix = "localhost:5432/db?application_name=scheme_test"
+    for driver, source, expected in (
+        (None, "postgres", "postgresql"),
+        (None, "postgresql+psycopg", "postgresql+psycopg2"),
+        (ModuleType("psycopg"), "postgres", "postgresql+psycopg"),
+        (ModuleType("psycopg"), "postgresql", "postgresql+psycopg"),
+        (ModuleType("psycopg"), "postgresql+psycopg2", "postgresql+psycopg2"),
+    ):
+        monkeypatch.setitem(sys.modules, "psycopg", driver)
+        captured.clear()
+        mod.open_storage(f"{source}://{suffix}")
+        assert captured["url"] == f"{expected}://{suffix}"
 
 
 def test_asgi_app_builds(monkeypatch, tmp_path):
@@ -237,8 +249,13 @@ def test_mailbox_daily_reset_covers_tenants_without_engagements(monkeypatch, tmp
     ))
     monkeypatch.setattr(celery_module, "_build_runtime", lambda: (None, store, events, ledger))
 
+    # An early beat run must not release today's quota.
+    assert celery_module.reset_daily_caps.run() == {"reset": 0}
+    assert store.get_mailbox("mbx-no-campaign").emails_sent_today == 7
+    from dataclasses import replace
+    from datetime import timedelta
+    store.save_mailbox(replace(store.get_mailbox("mbx-no-campaign"), last_send_reset=now - timedelta(days=1)))
     result = celery_module.reset_daily_caps.run()
-
     assert result == {"reset": 1}
     refreshed = store.get_mailbox("mbx-no-campaign")
     assert refreshed.emails_sent_today == 0
@@ -247,7 +264,7 @@ def test_mailbox_daily_reset_covers_tenants_without_engagements(monkeypatch, tmp
 
 def test_mailbox_warmup_covers_tenants_without_engagements(monkeypatch, tmp_path):
     import importlib
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     from engine import open_storage
     from engine.auth.mailbox_models import Mailbox
@@ -261,7 +278,7 @@ def test_mailbox_warmup_covers_tenants_without_engagements(monkeypatch, tmp_path
         email_address="sender@example.com",
         status="warming",
         warmup_day=0,
-        created_at=now,
+        created_at=now - timedelta(days=1),
         updated_at=now,
     ))
     monkeypatch.setattr(celery_module, "_build_runtime", lambda: (None, store, events, ledger))
@@ -360,3 +377,60 @@ def test_react_spa_deep_links_fall_back_to_index(tmp_path):
 
     assert response.status_code == 200
     assert '<div id="root"></div>' in response.text
+
+
+def test_opt_in_reply_sync_only_reads_the_target_mailbox_and_limits_pages(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from engine import Engagement, Event, EventKind, Prospect, open_storage
+    from engine.adapters.google_scopes import GMAIL_SEND, GMAIL_READONLY
+    from engine.auth.mailbox_models import Mailbox
+    from engine.worker.celery_app import poll_replies, schedule_reply_polls
+
+    url = f"sqlite:///{tmp_path / 'scheduled.sqlite'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("AUTOREACH_RUNTIME_SMART_DISPATCH", "1")
+    monkeypatch.setenv("AUTOREACH_REPLY_SYNC_ENABLED", "0")
+    store, events, _ = open_storage(url)
+    store.save_engagement(Engagement(id="c", customer_name="Team", offer="Help", icp_description="Test"),
+                          tenant_id="t")
+    for mid in ("target", "unused"):
+        store.save_mailbox(Mailbox(id=mid, tenant_id="t", email_address=f"{mid}@example.test",
+                                    credentials_json={"refresh_token": "fixture", "scopes": [GMAIL_SEND, GMAIL_READONLY]}))
+    for i in range(12):
+        store.save_prospect(Prospect(id=str(i), engagement_id="c", email=f"recipient{i}@example.test",
+                                     status="contacted"))
+        events.emit(Event(id=uuid4().hex, engagement_id="c", kind=EventKind.EMAIL_SENT, prospect_id=str(i),
+                          payload={"mailbox_id": "target", "gmail_thread_id": f"thread{i:02d}"}))
+    requested = []
+
+    class Gmail:
+        def users(self):
+            return self
+
+        def threads(self):
+            return self
+
+        def get(self, **kw):
+            requested.append(kw["id"])
+            return self
+
+        def execute(self):
+            return {"messages": []}
+
+    def load(self):
+        assert self.mailbox_id == "target"
+        return object()
+
+    monkeypatch.setattr("engine.adapters.db_token_store.DbTokenStore.load", load)
+    monkeypatch.setattr("googleapiclient.discovery.build", lambda *a, **kw: Gmail())
+    assert schedule_reply_polls.run()["queued"] == 0
+    assert "skipped" in poll_replies.run("c", mailbox_id="target")
+    monkeypatch.setenv("AUTOREACH_REPLY_SYNC_ENABLED", "1")
+    monkeypatch.setenv("AUTOREACH_ENGINE_PAUSED", "1")
+    assert schedule_reply_polls.run()["queued"] == 0
+    assert "skipped" in poll_replies.run("c", mailbox_id="target")
+    assert requested == []
+    monkeypatch.setenv("AUTOREACH_ENGINE_PAUSED", "0")
+    assert poll_replies.run("c", mailbox_id="target")["scanned"] == 10
+    assert poll_replies.run("c", mailbox_id="target")["scanned"] == 2
+    assert requested == [f"thread{i:02d}" for i in range(12)]

@@ -2,8 +2,8 @@
 M9 — MailboxHealthMonitor: warmup ramps + auto-pause on bad metrics.
 
 Two responsibilities:
-  1. Warmup: new mailboxes start at a low daily cap and ramp up over ~8 days,
-     mimicking organic sending growth so providers don't flag them.
+  1. Apply a conservative daily ceiling to mailboxes explicitly marked warming.
+     The operator's configured maximum remains a hard upper bound.
   2. Health: track bounce/spam rates; auto-pause a mailbox that breaches
      thresholds and (optionally) rotate to a reserve.
 
@@ -25,6 +25,15 @@ WARMUP_RAMP = [10, 15, 25, 40, 60, 80, 100, 150]
 
 BOUNCE_THRESHOLD = 0.05   # 5% → pause
 SPAM_THRESHOLD = 0.02     # 2% → pause
+
+
+def effective_daily_cap(mailbox) -> int:
+    """Local volume policy only. This cannot establish mail placement or reputation."""
+    maximum = int(mailbox.max_emails_per_day)
+    if mailbox.status != "warming":
+        return maximum
+    day = max(0, int(mailbox.warmup_day or 0))
+    return min(maximum, WARMUP_RAMP[day]) if day < len(WARMUP_RAMP) else maximum
 
 
 class HealthStatus(BaseModel):
@@ -154,7 +163,7 @@ class MailboxHealthMonitor:
         # 24-hour window. Events from other mailboxes are deliberately ignored.
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         sent = bounced = spam_complaints = 0
-        for ev in self._events.list_recent(limit=10_000):
+        for ev in self._events.delivery_events_since(since, mailbox_id):
             occurred_at = ev.occurred_at
             if occurred_at and occurred_at.tzinfo is None:
                 occurred_at = occurred_at.replace(tzinfo=timezone.utc)
@@ -174,7 +183,7 @@ class MailboxHealthMonitor:
             sent=sent,
             bounced=bounced,
             spam_complaints=spam_complaints,
-            recommended_daily_cap=self.recommended_cap(mailbox.warmup_day),
+            recommended_daily_cap=effective_daily_cap(mailbox),
         )
 
     def _build_status(
@@ -247,28 +256,10 @@ class MailboxHealthMonitor:
         return None
 
     def warmup_tick(self, tenant_id: str) -> int:
-        """
-        Advance warmup day for all warming/active mailboxes in a tenant and
-        update their daily cap. Returns count of mailboxes advanced.
-        Intended to run daily (cron / Celery beat).
-        """
-        advanced = 0
-        for mb in self._store.list_mailboxes(tenant_id):
-            if mb.status not in ("active", "warming"):
-                continue
-            new_day = mb.warmup_day + 1
-            new_cap = self.recommended_cap(new_day)
-            from engine.auth.mailbox_models import Mailbox
-            self._store.save_mailbox(Mailbox(
-                id=mb.id, tenant_id=mb.tenant_id, user_id=mb.user_id,
-                provider=mb.provider, email_address=mb.email_address,
-                display_name=mb.display_name, credentials_json=mb.credentials_json,
-                oauth_client_id=mb.oauth_client_id, oauth_client_secret=mb.oauth_client_secret,
-                max_emails_per_day=new_cap, emails_sent_today=mb.emails_sent_today,
-                last_send_reset=mb.last_send_reset, warmup_day=new_day,
-                status="active" if new_day >= len(WARMUP_RAMP) else "warming",
-                reputation_score=mb.reputation_score, last_error=mb.last_error,
-                created_at=mb.created_at, updated_at=datetime.now(timezone.utc),
-            ))
-            advanced += 1
-        return advanced
+        """Advance warming mailboxes only. Active and paused connections are untouched."""
+        return sum(
+            self._store.advance_warming_mailbox(
+                mb.id, expected_day=mb.warmup_day, final_day=len(WARMUP_RAMP),
+            )
+            for mb in self._store.list_mailboxes(tenant_id, status="warming")
+        )

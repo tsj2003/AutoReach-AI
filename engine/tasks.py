@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from typing import Any
 
@@ -50,51 +49,41 @@ async def dispatch_email_send_task(
     context: TenantContext,
     started: float | None = None,
 ) -> ExecutionResult:
-    """Health-gated production dispatch for approved HITL email jobs."""
-
-    from engine import open_storage
-    from engine.dispatch.provider import SMTPProvider
-    from engine.dispatch.router import SmartInboxRouter
-    from engine.services.mailbox_health import MailboxHealthMonitor
+    """A task carries an ID. The stored approval supplies the exact approved content."""
+    from engine.signals.feature_flags import is_engine_paused
+    from engine.worker.celery_app import _build_runtime
 
     started = started if started is not None else time.perf_counter()
-    db_url = os.getenv("DATABASE_URL") or os.getenv("AUTOREACH_DB", "sqlite:///autoreach_engine.db")
-    store, events, ledger = open_storage(db_url)
-    health_monitor = MailboxHealthMonitor(store=store, events=events)
-    provider = SMTPProvider(store=store, events=events, ledger=ledger)
-    router = SmartInboxRouter(
-        health_monitor=health_monitor,
-        provider=provider,
-        store=store,
-    )
+    job_id = payload.get("job_id")
+    output = {"task_name": "email_send", "tenant_id": context.tenant_id,
+              "campaign_id": context.campaign_id, "sent": False}
 
-    mailbox = await router.get_next_available_mailbox(
-        tenant_id=context.tenant_id,
-        recipient_email=payload.get("to"),
-    )
-    if mailbox is None:
+    def finish(error: str | None = None):
         return ExecutionResult(
-            success=False,
-            error="no healthy mailbox available for tenant",
-            output={"tenant_id": context.tenant_id},
+            success=output["sent"], error=error, output=output,
             duration_ms=max((time.perf_counter() - started) * 1000.0, 0.001),
         )
 
-    enriched_payload = dict(payload)
-    enriched_payload.setdefault("tenant_id", context.tenant_id)
-    enriched_payload.setdefault("campaign_id", context.campaign_id)
-    enriched_payload.setdefault("engagement_id", context.campaign_id)
-    enriched_payload["mailbox_id"] = mailbox.id
-    sent = await router.dispatch_email(mailbox_id=mailbox.id, payload=enriched_payload)
-    return ExecutionResult(
-        success=bool(sent),
-        output={
-            "task_name": "email_send",
-            "tenant_id": context.tenant_id,
-            "campaign_id": context.campaign_id,
-            "mailbox_id": mailbox.id,
-            "sent": bool(sent),
-        },
-        error=None if sent else "email dispatch failed",
-        duration_ms=max((time.perf_counter() - started) * 1000.0, 0.001),
-    )
+    if is_engine_paused():
+        return finish("Sending is paused.")
+    if not isinstance(job_id, str) or not job_id or not context.tenant_id or not context.campaign_id:
+        return finish("A stored, approved email job is required.")
+
+    def execute():
+        runtime, store, *_ = _build_runtime()
+        if not runtime.execute_approved_email(
+            job_id, tenant_id=context.tenant_id, engagement_id=context.campaign_id,
+        ):
+            return None
+        return store.get_job(job_id)
+
+    # The smart adapter is synchronous and creates its own event loop.
+    job = await asyncio.to_thread(execute)
+    if job is None:
+        return finish("Email job is unavailable, unapproved or not due.")
+    sent = job.state == "succeeded" and job.result.get("sent") is True and not job.result.get("dry_run")
+    output.update(job_id=job_id, sent=sent, state=job.state, mailbox_id=job.result.get("mailbox_id"),
+                  dry_run=bool(job.result.get("dry_run")))
+    if output["dry_run"]:
+        return finish("Preview only. No email was sent.")
+    return finish(None if sent else job.last_error or "Delivery not confirmed.")

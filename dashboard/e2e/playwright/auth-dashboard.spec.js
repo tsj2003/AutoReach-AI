@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("login page clears stale tokens and does not offer a fabricated demo account", async ({ page }) => {
+test("login clears an expired session without offering a fabricated demo account", async ({ page }) => {
   await page.goto("/app/login");
   await page.evaluate(() => {
     localStorage.setItem("autoreach_access_token", "stale-token");
@@ -17,9 +17,17 @@ test("login page clears stale tokens and does not offer a fabricated demo accoun
   await expect.poll(() => page.evaluate(() => localStorage.getItem("autoreach_access_token"))).toBeNull();
 });
 
-test("protected dashboard redirects anonymous visitors to landing", async ({ page }) => {
+test("anonymous visitors see a usable landing page and can start with a website", async ({ page }) => {
   await page.goto("/app/");
-
   await expect(page).toHaveURL(/\/app\/landing$/);
-  await expect(page.getByText("deliverability-first outbound")).toBeVisible();
+  const headline = page.getByRole("heading", { name: /Write it once.*Review every send/i });
+  await expect(headline).toBeInViewport();
+  await expect(headline).toHaveCSS("opacity", "1");
+  expect((await headline.boundingBox()).height).toBeGreaterThan(42);
+  await page.getByLabel("First name").fill("Ava");
+  await expect(page.getByText("Hi Ava,")).toBeVisible();
+  await page.getByLabel("Company website").fill("studio.example");
+  await page.getByRole("button", { name: "Create workspace" }).click();
+  await expect(page.getByRole("heading", { name: "Create your workspace" })).toBeVisible();
+  await expect(page.getByText(/choose whether to use studio\.example/i)).toBeVisible();
 });

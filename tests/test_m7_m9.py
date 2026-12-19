@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -102,13 +102,16 @@ def test_warmup_tick_advances_day_and_cap(storage):
     store, events, _ = storage
     now = datetime.now(timezone.utc)
     store.save_mailbox(Mailbox(id="m", tenant_id="t", email_address="x@y.com",
-                               warmup_day=0, status="warming", created_at=now, updated_at=now))
+                               warmup_day=0, status="warming", created_at=now - timedelta(days=1), updated_at=now))
     mon = MailboxHealthMonitor(store=store, events=events)
     advanced = mon.warmup_tick("t")
     assert advanced == 1
     mb = store.get_mailbox("m")
     assert mb.warmup_day == 1
-    assert mb.max_emails_per_day == WARMUP_RAMP[1]
+    from engine.services.mailbox_health import effective_daily_cap
+    assert effective_daily_cap(mb) == WARMUP_RAMP[1]
+    assert mb.max_emails_per_day == 50
+    assert mon.warmup_tick("t") == 0
 
 
 # ── M7 orphaned replies ───────────────────────────────────────────────────
@@ -167,6 +170,8 @@ def test_orphaned_api_list_and_attach(auth_client):
     r = client.post("/api/inbox/others/orph_x/attach", json={"prospect_id": p.id}, headers=h)
     assert r.status_code == 200
 
+    assert app.state.store.get_prospect(p.id).status == "replied"
+    assert not app.state.store.attach_orphaned_reply("orph_x", p.id, tenant_id=tid)
     # Now unmatched list is empty.
     r = client.get("/api/inbox/others", headers=h)
     assert len(r.json()) == 0

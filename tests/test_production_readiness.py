@@ -36,10 +36,8 @@ def test_readiness_passes_required_env_and_warns_optional():
             "AUTOREACH_CREDENTIAL_ENCRYPTION_KEY": FERNET_KEY,
             "AUTOREACH_ENABLE_CONSOLE": "0",
             "AUTOREACH_RUNTIME_SMART_DISPATCH": "1",
-            "GEMINI_API_KEY": "gemini-secret",
             "GOOGLE_CLIENT_ID": "google-client",
             "GOOGLE_CLIENT_SECRET": "google-secret",
-            "CALCOM_WEBHOOK_SECRET": "cal-secret",
             "AUTOREACH_WORKER_QUEUES": "engine,maintenance,standard-agents",
         }
     ).evaluate()
@@ -50,6 +48,7 @@ def test_readiness_passes_required_env_and_warns_optional():
     assert statuses["standard_agent_queue"] == "PASS"
     assert statuses["smart_runtime_dispatch"] == "PASS"
     assert statuses["phoenix_endpoint"] == "WARN"
+    assert statuses["calcom_webhook_secret"] == statuses["model_configuration"] == "WARN"
 
 
 def test_readiness_does_not_expose_secret_values():

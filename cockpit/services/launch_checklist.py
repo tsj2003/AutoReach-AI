@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+from engine.adapters.gmail_token_store import gmail_credentials_are_sendable
+from engine.adapters.google_scopes import has_campaign_scopes
+from engine.services.csv_ingest import EMAIL_RE
+
+
+def mailbox_ready_for_campaign(mailbox) -> bool:
+    info = mailbox.credentials_json or {}
+    return (
+        mailbox.status == "active"
+        and mailbox.provider == "gmail"
+        and has_campaign_scopes(info.get("scopes"))
+        and gmail_credentials_are_sendable(info)[0]
+    )
 
 
 class LaunchChecklistItem(BaseModel):
@@ -19,6 +32,7 @@ class LaunchChecklistResult(BaseModel):
     tenant_id: str
     campaign_id: str
     is_launch_ready: bool
+    audience_revision: str = ""
     items: list[LaunchChecklistItem] = Field(default_factory=list)
 
 
@@ -30,13 +44,13 @@ class PilotLaunchChecklist:
 
     def evaluate(self, *, tenant_id: str, campaign_id: str) -> LaunchChecklistResult:
         engagement = self._store.get_engagement(campaign_id, tenant_id=tenant_id)
-        if engagement is None:
+        if engagement is None or engagement.status == "cancelled":
             items = [
                 LaunchChecklistItem(
                     key="campaign_scope",
                     label="Campaign ownership",
                     passed=False,
-                    detail="Campaign was not found for this tenant.",
+                    detail="The campaign is archived or unavailable.",
                 )
             ]
             return LaunchChecklistResult(
@@ -47,70 +61,86 @@ class PilotLaunchChecklist:
             )
 
         metadata = dict(getattr(engagement, "metadata", {}) or {})
+        domain = (metadata.get("deliverability_preflight") or {}).get("domain", "")
+        contacts = self._contactable_prospects_item(campaign_id)
         items = [
             self._dns_item(metadata),
-            self._client_cure_item(metadata),
-            self._mailbox_item(tenant_id),
+            self._client_cure_item(metadata, engagement.offer),
+            self._mailbox_item(tenant_id, domain),
             self._budget_item(engagement),
-            self._signal_matrix_item(metadata),
+            self._signal_matrix_item(metadata, contacts.passed),
             self._hitl_item(campaign_id),
-            self._contactable_prospects_item(campaign_id),
+            contacts,
         ]
         return LaunchChecklistResult(
             tenant_id=tenant_id,
             campaign_id=campaign_id,
             is_launch_ready=all(item.passed for item in items),
+            audience_revision=self._store.audience_revision(campaign_id),
             items=items,
         )
 
-    def activate_if_ready(self, *, tenant_id: str, campaign_id: str) -> LaunchChecklistResult:
+    def activate_if_ready(
+        self, *, tenant_id: str, campaign_id: str, operator_id: str,
+        permission_confirmed: bool, contact_count: int, audience_revision: str,
+    ) -> LaunchChecklistResult:
         result = self.evaluate(tenant_id=tenant_id, campaign_id=campaign_id)
         if not result.is_launch_ready:
             return result
 
-        engagement = self._store.get_engagement(campaign_id, tenant_id=tenant_id)
-        if engagement is not None and getattr(engagement, "status", "") != "active":
-            self._store.save_engagement(
-                replace(engagement, status="active"),
-                tenant_id=tenant_id,
-            )
+        if not permission_confirmed or not self._store.activate_audience(
+            campaign_id, tenant_id=tenant_id, operator_id=operator_id, expected_contacts=contact_count,
+            expected_revision=audience_revision,
+        ):
+            result.is_launch_ready = False
+            result.items.append(LaunchChecklistItem(
+                key="permission", label="Confirm recipients", passed=False,
+                detail="Refresh the campaign and confirm permission to email the current contact list.",
+            ))
         return result
 
     @staticmethod
     def _dns_item(metadata: dict[str, Any]) -> LaunchChecklistItem:
         preflight = dict(metadata.get("deliverability_preflight") or {})
-        passed = preflight.get("is_safe_to_send") is True or metadata.get("onboarding_status") == "ACTIVE"
+        passed = preflight.get("is_safe_to_send") is True and bool(preflight.get("domain"))
+        detail = "SPF and DMARC records checked." if passed else "Check SPF and DMARC for the sending domain."
+        problems = preflight.get("warnings") if passed else preflight.get("failure_reasons")
+        if problems:
+            detail += " " + " ".join(str(problem) for problem in problems)
         return LaunchChecklistItem(
             key="dns_preflight",
             label="Deliverability preflight",
             passed=passed,
-            detail="SPF and DMARC passed." if passed else "SPF and DMARC must pass before launch.",
+            detail=detail,
         )
 
     @staticmethod
-    def _client_cure_item(metadata: dict[str, Any]) -> LaunchChecklistItem:
-        client_cure = str(metadata.get("client_cure") or "").strip()
+    def _client_cure_item(metadata: dict[str, Any], offer: str) -> LaunchChecklistItem:
+        client_cure = str(metadata.get("client_cure") or offer or "").strip()
         return LaunchChecklistItem(
             key="client_cure",
-            label="Client cure",
+            label="Campaign offer",
             passed=bool(client_cure),
             detail=(
-                "Specific client cure is configured."
-                if client_cure else "Describe the exact pain this client's product cures."
+                "Offer provided." if client_cure else "Describe what you offer the recipient."
             ),
         )
 
-    def _mailbox_item(self, tenant_id: str) -> LaunchChecklistItem:
+    def _mailbox_item(self, tenant_id: str, domain: str) -> LaunchChecklistItem:
         list_mailboxes = getattr(self._store, "list_mailboxes", None)
         mailboxes = list(list_mailboxes(tenant_id)) if callable(list_mailboxes) else []
-        usable = [mb for mb in mailboxes if getattr(mb, "status", "") in ("active", "warming")]
+        usable = [mb for mb in mailboxes if mailbox_ready_for_campaign(mb)]
+        if domain:
+            usable = [
+                mb for mb in usable if mb.email_address.rpartition("@")[2].lower() == domain.lower()
+            ]
         return LaunchChecklistItem(
             key="mailbox_ready",
             label="Mailbox connected",
             passed=bool(usable),
             detail=(
                 f"{len(usable)} usable mailbox connection(s)."
-                if usable else "Connect at least one active or warming mailbox."
+                if usable else "Connect active Gmail with permission to send and read replies on the checked domain."
             ),
         )
 
@@ -129,17 +159,17 @@ class PilotLaunchChecklist:
         )
 
     @staticmethod
-    def _signal_matrix_item(metadata: dict[str, Any]) -> LaunchChecklistItem:
+    def _signal_matrix_item(metadata: dict[str, Any], has_contacts: bool) -> LaunchChecklistItem:
         matrix = dict(metadata.get("signal_matrix") or {})
         allowed = matrix.get("allowed_signal_types") or []
-        passed = isinstance(allowed, list) and len(allowed) > 0
+        signals = isinstance(allowed, list) and len(allowed) > 0
         return LaunchChecklistItem(
             key="signal_matrix",
-            label="Signal matrix",
-            passed=passed,
+            label="Audience source",
+            passed=signals or has_contacts,
             detail=(
                 f"{len(allowed)} allowed signal type(s) configured."
-                if passed else "Configure at least one allowed intent signal type."
+                if signals else "Using your contact list." if has_contacts else "Add contacts or select a signal source."
             ),
         )
 
@@ -155,24 +185,30 @@ class PilotLaunchChecklist:
             passed=bool(configured),
             detail=(
                 "Human approval threshold is configured."
-                if configured else "Configure HITL approval before launch."
+                if configured else "Configure manual approval before launch."
             ),
         )
 
     def _contactable_prospects_item(self, campaign_id: str) -> LaunchChecklistItem:
-        prospects = list(self._store.list_prospects(campaign_id, limit=10_000))
-        contactable = [
-            p for p in prospects
-            if str(getattr(p, "email", "") or "").strip()
-        ]
-        passed = len(contactable) >= 1
+        # Read only as far as the first eligible address. Suppressed rows may
+        # fill the first page of a large import.
+        cursor = None
+        while True:
+            prospects, cursor = self._store.list_prospects_cursor(campaign_id, cursor=cursor, limit=250)
+            passed = any(
+                p.status in {"new", "contacted"}
+                and EMAIL_RE.fullmatch((p.email or "").strip())
+                and not self._store.address_suppressed(campaign_id, p.email)
+                for p in prospects
+            )
+            if passed or not cursor:
+                break
         return LaunchChecklistItem(
             key="contactable_prospects",
             label="Contactable prospects",
             passed=passed,
             detail=(
-                f"{len(contactable)} prospect(s) with email (of {len(prospects)} total)."
-                if passed
-                else "Add at least one prospect with an email before launch (CSV, manual add, or scrape)."
+                "At least one eligible email address is available."
+                if passed else "Import or add a contact with a usable, unsuppressed email address."
             ),
         )

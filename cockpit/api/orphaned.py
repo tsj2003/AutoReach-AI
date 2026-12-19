@@ -42,7 +42,7 @@ def attach(
     eng = store.get_engagement(prospect.engagement_id, tenant_id=current_user.tenant_id)
     if not eng:
         raise HTTPException(403, "Access denied")
-    if not store.attach_orphaned_reply(orphan_id, body.prospect_id):
+    if not store.attach_orphaned_reply(orphan_id, body.prospect_id, tenant_id=current_user.tenant_id):
         raise HTTPException(404, "Orphaned reply not found")
     return {"ok": True}
 

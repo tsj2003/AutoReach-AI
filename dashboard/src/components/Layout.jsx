@@ -1,73 +1,59 @@
-import { Link, Outlet, useLocation } from "react-router-dom";
+import { useState } from "react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext.jsx";
-import { AttainlyLogo, CornerBrackets } from "./gojiberry/index.js";
+import { AttainlyLogo } from "./gojiberry/index.js";
 
 export default function Layout() {
   const { user, logout } = useAuth();
-  const loc = useLocation();
-  // Customer-core nav only — Integrations/MCP/Playbooks/Signals live on backup/full-product-surface.
-  // Phase one: email outreach. LinkedIn seat page is not linked.
+  const { pathname } = useLocation();
+  const [menuOpen, setMenuOpen] = useState(false);
   const nav = [
-    { to: "/", label: "Dashboard", num: "01" },
-    { to: "/explore", label: "Find leads", num: "02" },
-    { to: "/campaigns", label: "Campaigns", num: "03" },
-    { to: "/operations/mailboxes", label: "Mailboxes", num: "04" },
-    { to: "/operations", label: "Operations", num: "05" },
-    { to: "/billing", label: "Billing", num: "06" },
+    { to: "/", label: "Overview" },
+    { to: "/campaigns", label: "Campaigns" },
+    { to: "/operations/mailboxes", label: "Mailboxes" },
+    ...(["owner", "admin"].includes(user?.role) ? [{ to: "/operations", label: "Operations" }] : []),
+    { to: "/billing", label: "Plan & usage" },
   ];
   return (
     <div className="shell">
+      <a className="skip-link" href="#workspace">Skip to workspace</a>
       <aside className="sidebar">
-        <div className="brand" style={{ paddingBottom: 14, borderBottom: "1px solid #EAEAEA", marginBottom: 12 }}>
-          <Link to="/landing" style={{ textDecoration: "none" }}>
-            <AttainlyLogo size={24} text="Attainly" subText="AI" />
+        <div className="brand">
+          <Link to="/" onClick={() => setMenuOpen(false)} aria-label="Attainly overview">
+            <AttainlyLogo size={38} />
           </Link>
-        </div>
-        <nav>
-          {nav.map((n) => {
-            const isActive =
-              n.to === "/"
-                ? loc.pathname === "/"
-                : loc.pathname === n.to || loc.pathname.startsWith(`${n.to}/`);
-            return (
-              <Link
-                key={n.to}
-                to={n.to}
-                className={isActive ? "active" : ""}
-              >
-                <span>{n.label}</span>
-                <span className="sidebar-nav-num">{n.num}</span>
-              </Link>
-            );
-          })}
-        </nav>
-        <div className="sidebar-foot" style={{ position: "relative" }}>
-          <div className="muted small">{user?.email}</div>
-          <div className="muted small">
-            {user?.tenant_name} · {user?.plan}
-          </div>
-          <button className="btn small" onClick={logout}>
-            Sign out
+          <button className="btn menu-toggle" type="button" aria-controls="workspace-menu"
+            aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>
+            {menuOpen ? "Close" : "Menu"}
           </button>
-          <div className="sidebar-tag">
-            <AttainlyLogo size={16} text="Attainly" />
+        </div>
+        <div className="workspace-menu" data-open={menuOpen} id="workspace-menu">
+          <Link to="/explore" className="btn primary new-campaign" onClick={() => setMenuOpen(false)}>
+            <span aria-hidden="true">+</span> New campaign
+          </Link>
+          <nav aria-label="Workspace">
+            {nav.map(({ to, label }) => (
+              <NavLink key={to} to={to} end={to !== "/campaigns"} onClick={() => setMenuOpen(false)}>
+                {label}
+              </NavLink>
+            ))}
+            <a href="/app/handoff.html">Handoff check</a>
+          </nav>
+          <div className="sidebar-foot">
+            <strong>{user?.tenant_name}</strong>
+            <span className="muted small">{user?.email}</span>
+            <button className="btn" onClick={logout}>Sign out</button>
           </div>
         </div>
       </aside>
-      <main className="main">
+      <main className="main" id="workspace" tabIndex={-1}>
         {user?.trial_active && (
-          <div className="trial-banner" style={{ position: "relative" }}>
-            <CornerBrackets variant="diagonal" size={6} color="#0A0A0A" offset={-1} />
-            <span>
-              ✨ You're on a free Pro trial — {user.trial_days_left} day
-              {user.trial_days_left === 1 ? "" : "s"} left.
-            </span>
-            <Link to="/billing" className="btn small primary">
-              Choose a plan
-            </Link>
+          <div className="trial-banner">
+            <span>Pro trial · {user.trial_days_left} day{user.trial_days_left === 1 ? "" : "s"} left</span>
+            <Link to="/billing">View plan</Link>
           </div>
         )}
-        <Outlet />
+        <Outlet key={pathname} />
       </main>
     </div>
   );

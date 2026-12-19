@@ -1,13 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import useResource from "../api/useResource.js";
 import { api } from "../api/client.js";
 import { useAuth } from "../contexts/AuthContext.jsx";
-import {
-  CornerBrackets,
-  PulseDot,
-  HeaderTag,
-  GradientPill,
-} from "../components/gojiberry/index.js";
-
 const RZP_SRC = "https://checkout.razorpay.com/v1/checkout.js";
 
 function loadRazorpay() {
@@ -32,24 +26,13 @@ function fmtAmount(amount, currency) {
 
 export default function Billing() {
   const { user, refreshUser } = useAuth();
-  const [config, setConfig] = useState(null);
-  const [data, setData] = useState(null);
-  const [usage, setUsage] = useState(null);
+  const config = useResource("/api/billing/config");
+  const plans = useResource("/api/billing/plans");
+  const usage = useResource("/api/billing/usage");
+  const limits = useResource("/api/billing/plan");
   const [busy, setBusy] = useState("");
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
-
-  useEffect(() => {
-    Promise.all([
-      api.get("/api/billing/config").catch(() => ({ enabled: false })),
-      api.get("/api/billing/plans").catch(() => null),
-      api.get("/api/billing/usage").catch(() => null),
-    ]).then(([cfg, plans, use]) => {
-      setConfig(cfg);
-      setData(plans);
-      setUsage(use);
-    });
-  }, []);
 
   async function buy(planId) {
     setErr("");
@@ -73,15 +56,17 @@ export default function Billing() {
           theme: { color: "#D86B23" },
           handler: async (resp) => {
             try {
-              await api.post("/api/billing/verify", {
+              const result = await api.post("/api/billing/verify", {
                 razorpay_order_id: resp.razorpay_order_id,
                 razorpay_payment_id: resp.razorpay_payment_id,
                 razorpay_signature: resp.razorpay_signature,
               });
+              if (!result.ok || result.plan !== planId) throw new Error("Plan change was not confirmed. Check billing before trying again.");
+              setMsg(`Your ${order.plan_name} plan was verified.`);
+              plans.refresh();
+              usage.refresh();
+              limits.refresh();
               await refreshUser();
-              const fresh = await api.get("/api/billing/usage").catch(() => null);
-              if (fresh) setUsage(fresh);
-              setMsg(`You're now on the ${order.plan_name} plan.`);
               resolve();
             } catch (e) {
               reject(e);
@@ -101,96 +86,63 @@ export default function Billing() {
     }
   }
 
-  if (!config) return <div className="muted">Loading…</div>;
+  const stats = usage.data?.usage;
+  const caps = limits.data?.limits;
+  const active = usage.data?.plan || user?.plan;
+  const purchasable = plans.data?.plans ?? [];
 
   return (
     <div>
       <div className="page-head">
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <PulseDot size={10} color="#D86B23" />
-            <HeaderTag variant={3} text="PLAN · USAGE · UPGRADE" />
-          </div>
-          <h1 style={{ marginTop: 6 }}>Billing &amp; plan</h1>
-          <p className="muted">
-            You're on the <strong>{user?.plan}</strong> plan.
-          </p>
+          <h1>Plan & usage</h1>
+          <p className="muted">Current plan · {active}{user?.trial_active && " trial"}</p>
         </div>
-        <GradientPill variant="peach">{user?.plan || "free"}</GradientPill>
       </div>
-
-      {msg && <div className="notice">{msg}</div>}
-      {err && <div className="error">{err}</div>}
-
-      {usage && (
-        <div className="stat-grid">
-          <div className="stat-card" style={{ position: "relative" }}>
-            <CornerBrackets variant="all" size={6} color="#0A0A0A" offset={-1} />
-            <div
-              className="stat-value"
-              style={
-                usage.usage.campaigns > usage.usage.campaigns_limit
-                  ? { color: "#B42318" }
-                  : undefined
-              }
-            >
-              {usage.usage.campaigns}/{usage.usage.campaigns_limit}
-            </div>
-            <div className="stat-label">Campaigns used</div>
+      {msg && <p className="notice" role="status">{msg}</p>}
+      {err && <p className="error" role="alert">{err}</p>}
+      {[["checkout", config], ["plans", plans], ["usage", usage], ["limits", limits]].map(([label, resource]) => resource.error && (
+        <p key={label} className="error" role="alert">Couldn’t load {label}. {resource.error} <button className="btn" onClick={resource.refresh}>Retry</button></p>
+      ))}
+      {usage.loading && <p role="status">Loading usage…</p>}
+      {stats && (
+        <>
+          <div className="stat-grid">
+            <div className="stat-card"><div className="stat-label">Campaigns used</div>
+              <div className="stat-value">{stats.campaigns} / {stats.campaigns_limit}</div></div>
+            <div className="stat-card"><div className="stat-label">Contacts used</div>
+              <div className="stat-value">{stats.leads_total.toLocaleString()} / {stats.leads_limit.toLocaleString()}</div></div>
+            {caps && <div className="stat-card"><div className="stat-label">Mailbox limit</div>
+              <div className="stat-value">{caps.max_mailboxes}</div></div>}
+            {caps && <div className="stat-card"><div className="stat-label">Daily email limit</div>
+              <div className="stat-value">{caps.max_emails_per_day}</div></div>}
           </div>
-          <div className="stat-card" style={{ position: "relative" }}>
-            <CornerBrackets variant="all" size={6} color="#0A0A0A" offset={-1} />
-            <div className="stat-value">{usage.usage.leads_total}/{usage.usage.leads_limit}</div>
-            <div className="stat-label">Leads used</div>
-          </div>
-        </div>
+          <p className="muted small">Cancelling a campaign frees its campaign slot. The retained contacts still count toward your contact limit.</p>
+          {stats.campaigns >= stats.campaigns_limit && <p className="notice">You’re at the campaign limit for this plan. Cancel an unused campaign to free a slot.</p>}
+        </>
       )}
-
-      {usage && usage.usage.campaigns >= usage.usage.campaigns_limit && (
-        <div className="notice" style={{ marginBottom: 14 }}>
-          You are at your campaign limit ({usage.usage.campaigns_limit} on{" "}
-          <strong>{usage.plan}</strong>). New campaigns are blocked until you archive one or
-          upgrade.
-        </div>
-      )}
-
-      {!config.enabled && (
-        <div className="card" style={{ position: "relative" }}>
-          <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
-          <HeaderTag variant={1} text="PAYMENTS" />
-          <h3 style={{ marginTop: 8 }}>Self-serve upgrades coming soon</h3>
-          <p className="muted">
-            Card checkout is not enabled on this pilot environment yet. During the pilot, ask
-            your Attainly contact to raise your plan limits (or cancel unused campaigns to stay
-            within free).
-          </p>
-        </div>
-      )}
-
-      {config.enabled && data && (
-        <div className="plan-grid">
-          {data.plans.map((p) => {
-            const current = data.current_plan === p.id;
-            return (
-              <div key={p.id} className={`plan-card ${current ? "current" : ""}`} style={{ position: "relative" }}>
-                <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
-                <div className="plan-name">{p.name}</div>
-                <div className="plan-price">
-                  {fmtAmount(p.amount, data.currency)}
-                  <span className="plan-per">/mo</span>
+      {config.data?.enabled === false && <p className="notice">Online checkout is unavailable for this workspace.</p>}
+      {config.data?.enabled && plans.data && (
+        <section>
+          <h2>Buy a plan</h2>
+          <p>Checkout creates one Razorpay order for the amount shown. Purchasing ends your trial.</p>
+          <div className="plan-grid">
+            {purchasable.map((plan) => {
+              const current = !user.trial_active && active === plan.id;
+              return (
+                <div key={plan.id} className={`plan-card ${current ? "current" : ""}`}>
+                  <div className="plan-name">{plan.name}</div>
+                  <div className="plan-price">{fmtAmount(plan.amount, plans.data.currency)}</div>
+                  <div className="plan-blurb">{plan.blurb}</div>
+                  <button className="btn primary plan-btn" disabled={current || Boolean(busy) || usage.loading || Boolean(usage.error)}
+                    onClick={() => buy(plan.id)}>
+                    {current ? "Current plan" : busy === plan.id ? "Opening…" : `Buy ${plan.name}`}
+                  </button>
                 </div>
-                <div className="plan-blurb">{p.blurb}</div>
-                <button
-                  className={current ? "btn plan-btn" : "gb-dark-btn plan-btn"}
-                  disabled={current || busy === p.id}
-                  onClick={() => buy(p.id)}
-                >
-                  {current ? "Current plan" : busy === p.id ? "Opening…" : `Upgrade to ${p.name}`}
-                </button>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        </section>
       )}
     </div>
   );

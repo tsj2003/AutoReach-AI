@@ -29,7 +29,7 @@ from engine.core.protocols import (
     EventSink,
     Store,
 )
-from engine.core.state import IllegalTransition, JobState, JobStateMachine
+from engine.core.state import JobState, JobStateMachine
 from engine.core.types import Agent, Event, EventKind, Job, JobKind
 from engine.runtime.context import (
     ExecutionResult,
@@ -121,6 +121,7 @@ class EngineRuntime:
         adapters: AdapterRegistry,
         agent_runners: dict[str, AgentRunner],
         require_tenant_scope: bool = False,
+        require_email_approval: bool = False,
     ) -> None:
         self._store = store
         self._events = events
@@ -133,6 +134,7 @@ class EngineRuntime:
         # allow_all_tenants=True. Left False for the single-operator CLI and
         # tests, where processing the whole (single-tenant) store is intended.
         self._require_tenant_scope = require_tenant_scope
+        self._require_email_approval = require_email_approval
 
     # ───────────────────── Public API ─────────────────────
 
@@ -151,12 +153,11 @@ class EngineRuntime:
         proposed = list(runner.plan(agent, context=ctx))
         new_count = 0
         for job in proposed:
-            existing = self._store.get_job(job.id)
-            if existing is not None:
-                # Idempotent planning — runner returned a deterministic ID
-                # that already exists. Skip.
+            # Hosted campaigns promise review on every send, even after the legacy ramp.
+            if self._require_email_approval and job.kind == JobKind.EMAIL_SEND:
+                job.requires_approval = True
+            if not self._store.create_job_once(job):
                 continue
-            self._store.save_job(job)
             self._emit(
                 EventKind.JOB_CREATED,
                 engagement_id=job.engagement_id,
@@ -245,7 +246,8 @@ class EngineRuntime:
             )
         ):
             try:
-                self._execute_one(job)
+                if not self._execute_one(job):
+                    continue
             except Exception:
                 logger.exception("unexpected error executing job %s", job.id)
                 # Don't let a single bad job stop the loop.
@@ -261,6 +263,9 @@ class EngineRuntime:
         allow_all_tenants: bool = False,
     ) -> dict[str, int]:
         """One full cycle: plan + execute one batch."""
+        self.reconcile_stale_deliveries(
+            tenant_id=tenant_id, engagement_id=engagement_id, allow_all_tenants=allow_all_tenants,
+        )
         planned = self.plan_all(
             tenant_id=tenant_id,
             engagement_id=engagement_id,
@@ -299,6 +304,17 @@ class EngineRuntime:
                 break
         return totals
 
+    def execute_approved_email(self, job_id: str, *, tenant_id: str, engagement_id: str) -> bool:
+        """Execute only the stored, due, approved revision of a queued email."""
+        job = self._store.get_job(job_id)
+        now = _utcnow()
+        if (not job or job.kind != JobKind.EMAIL_SEND or job.state != JobState.APPROVED.value
+                or not self._job_in_scope(job, tenant_id=tenant_id, engagement_id=engagement_id)
+                or job.payload.get("copilot_approved") is not True
+                or (job.not_before and job.not_before > now) or (job.scheduled_for and job.scheduled_for > now)):
+            return False
+        return self._execute_one(job)
+
     def approve_job(
         self,
         job_id: str,
@@ -325,15 +341,15 @@ class EngineRuntime:
             payload["copy_quality_error"] = quality_error
             job.payload = payload
             job.last_error = quality_error
-            self._store.save_job(job)
-            return True
+            return self._store.update_job_if_current(job, previous=JobState.AWAITING_APPROVAL.value)
         payload.pop("copy_quality_error", None)
         job.state = JobStateMachine.transition(job.state, JobState.APPROVED).value
         payload["copilot_approved"] = True
         payload["score_gate"] = False
         job.payload = payload
         job.last_error = None
-        self._store.save_job(job)
+        if not self._store.update_job_if_current(job, previous=JobState.AWAITING_APPROVAL.value, active=True):
+            return False
         self._emit(
             EventKind.JOB_APPROVED,
             engagement_id=job.engagement_id,
@@ -343,12 +359,10 @@ class EngineRuntime:
         )
         # Copilot Approve is the send instruction. Do not wait for beat —
         # mailbox dispatch runs now via GmailMailer / SmartRoutedEmailAdapter.
-        fresh = self._store.get_job(job_id)
-        if fresh is not None:
-            try:
-                self._execute_one(fresh)
-            except Exception:
-                logger.exception("copilot approve execute failed job=%s", job_id)
+        try:
+            self._execute_one(job)
+        except Exception:
+            logger.exception("copilot approve execute failed job=%s", job_id)
         return True
 
     def reject_job(
@@ -367,7 +381,8 @@ class EngineRuntime:
             return False
         job.state = JobStateMachine.transition(job.state, JobState.REJECTED).value
         job.last_error = reason or "rejected by operator"
-        self._store.save_job(job)
+        if not self._store.update_job_if_current(job, previous=JobState.AWAITING_APPROVAL.value):
+            return False
         self._emit(
             EventKind.JOB_REJECTED,
             engagement_id=job.engagement_id,
@@ -397,8 +412,7 @@ class EngineRuntime:
         payload["snoozed_until"] = until.isoformat()
         job.payload = payload
         job.scheduled_for = until
-        self._store.save_job(job)
-        return True
+        return self._store.update_job_if_current(job, previous=JobState.AWAITING_APPROVAL.value)
 
     # ───────────────────── Internals ─────────────────────
 
@@ -415,29 +429,37 @@ class EngineRuntime:
             return self._store.get_engagement(job.engagement_id, tenant_id=tenant_id) is not None
         return True
 
-    def _execute_one(self, job: Job) -> None:
+    def _execute_one(self, job: Job) -> bool:
+        """Only a worker that claims this revision may emit an event or call the adapter."""
+        previous = job.state
+        if previous not in (JobState.PENDING.value, JobState.APPROVED.value):
+            return False
+        if self._require_email_approval and job.kind == JobKind.EMAIL_SEND:
+            job.requires_approval = True
         # Phase one does not invoke the LinkedIn adapter. Fail closed so a
         # leftover linkedin.action job cannot be marked sent.
         if job.kind == JobKind.LINKEDIN_ACTION and job.state in (
             JobState.PENDING.value,
             JobState.APPROVED.value,
         ):
-            if job.state == JobState.APPROVED.value:
-                job.state = JobStateMachine.transition(job.state, JobState.RUNNING).value
-                job.attempt += 1
+            job.state = JobStateMachine.transition(previous, JobState.RUNNING).value
+            job.attempt += 1
+            if not self._store.update_job_if_current(job, previous=previous):
+                return False
             self._fail_job(
                 job,
                 error="LinkedIn outreach is paused for phase one. Add an email step. Nothing was sent.",
                 retryable=False,
             )
-            return
+            return True
 
         # 1. HITL gate — if the job needs approval and is still pending, park it.
         if job.requires_approval and job.state == JobState.PENDING.value:
             job.state = JobStateMachine.transition(
                 job.state, JobState.AWAITING_APPROVAL
             ).value
-            self._store.save_job(job)
+            if not self._store.update_job_if_current(job, previous=previous, active=True):
+                return False
             self._emit(
                 EventKind.JOB_AWAITING_APPROVAL,
                 engagement_id=job.engagement_id,
@@ -445,26 +467,25 @@ class EngineRuntime:
                 job_id=job.id,
                 prospect_id=job.prospect_id,
             )
-            return
+            return True
 
-        # 2. Find an adapter.
+        # Claim before touching the adapter. A pause that wins the race prevents dispatch.
+        job.state = JobStateMachine.transition(previous, JobState.RUNNING).value
+        job.attempt += 1
+        if not self._store.update_job_if_current(job, previous=previous, active=True):
+            return False
+        if job.kind == JobKind.EMAIL_SEND and job.prospect_id:
+            prospect = self._store.get_prospect(job.prospect_id)
+            from engine.services.inbound import deferred
+            if (not prospect or prospect.status not in {"new", "contacted", "sent"}
+                    or deferred(prospect.raw)
+                    or self._store.address_suppressed(job.engagement_id, prospect.email or "")):
+                self._fail_job(job, error="Contact is no longer eligible for outreach.", retryable=False)
+                return True
         adapter = self._adapters.find(job)
         if adapter is None:
-            self._fail_job(
-                job,
-                error=f"no adapter handles job kind={job.kind.value}",
-                retryable=False,
-            )
-            return
-
-        # 3. Transition to running.
-        try:
-            job.state = JobStateMachine.transition(job.state, JobState.RUNNING).value
-        except IllegalTransition as exc:
-            logger.warning("job %s in unexpected state %s: %s", job.id, job.state, exc)
-            return
-        job.attempt += 1
-        self._store.save_job(job)
+            self._fail_job(job, error=f"no adapter handles job kind={job.kind.value}", retryable=False)
+            return True
         self._emit(
             EventKind.JOB_STARTED,
             engagement_id=job.engagement_id,
@@ -488,6 +509,19 @@ class EngineRuntime:
         # 5. Apply result.
         if result.succeeded:
             self._succeed_job(job, output=dict(result.output))
+        elif result.output.get("delivery_unknown"):
+            self._hold_unknown_delivery(job)
+        elif result.output.get("policy_blocked") and job.requires_approval:
+            # A cap or a failed check is not a permanent failure. Keep the
+            # draft visible and require another explicit approval.
+            job.state = JobStateMachine.transition(job.state, JobState.AWAITING_APPROVAL).value
+            job.last_error = result.error
+            job.result = dict(result.output)
+            job.payload = {**job.payload, "copilot_approved": False}
+            if not self._store.update_job_if_current(job, previous=JobState.RUNNING.value):
+                return False
+            self._emit(EventKind.JOB_AWAITING_APPROVAL, engagement_id=job.engagement_id,
+                       job_id=job.id, prospect_id=job.prospect_id, payload={"policy_blocked": True})
         else:
             self._fail_job(
                 job,
@@ -495,12 +529,29 @@ class EngineRuntime:
                 retryable=bool(result.retryable),
                 output=dict(result.output),
             )
+        return True
+
+    def _hold_unknown_delivery(self, job: Job) -> bool:
+        """Do not resend after an unacknowledged external write."""
+        return self._store.mark_delivery_unknown(job)
+
+    def reconcile_stale_deliveries(
+        self, *, tenant_id: Optional[str] = None, engagement_id: Optional[str] = None,
+        allow_all_tenants: bool = False, older_than: timedelta = timedelta(minutes=15),
+    ) -> int:
+        """Surface interrupted sends for manual reconciliation. Never retry them automatically."""
+        self._ensure_scope(tenant_id=tenant_id, engagement_id=engagement_id, allow_all_tenants=allow_all_tenants)
+        cutoff = _utcnow() - older_than
+        return sum(self._hold_unknown_delivery(job) for job in self._store.interrupted_deliveries(
+            cutoff, tenant_id=tenant_id, engagement_id=engagement_id,
+        ))
 
     def _succeed_job(self, job: Job, *, output: dict) -> None:
         job.state = JobStateMachine.transition(job.state, JobState.SUCCEEDED).value
         job.result = output
         job.last_error = None
-        self._store.save_job(job)
+        if not self._store.update_job_if_current(job, previous=JobState.RUNNING.value):
+            return
         self._emit(
             EventKind.JOB_SUCCEEDED,
             engagement_id=job.engagement_id,
@@ -512,7 +563,7 @@ class EngineRuntime:
         # Advance the prospect to 'contacted' after a successful email send,
         # so multi-step sequence planning treats them as mid-sequence (not new).
         # Only advance a 'new' prospect — never override replied/booked/unsubscribed.
-        if job.kind in (JobKind.EMAIL_SEND, JobKind.LINKEDIN_ACTION) and job.prospect_id:
+        if job.kind == JobKind.EMAIL_SEND and job.prospect_id and output.get("sent") is True and not output.get("dry_run"):
             self._advance_prospect_to_contacted(job.prospect_id)
 
     def _advance_prospect_to_contacted(self, prospect_id: str) -> None:
@@ -547,7 +598,8 @@ class EngineRuntime:
         job.last_error = error
         if output is not None:
             job.result = output
-        self._store.save_job(job)
+        if not self._store.update_job_if_current(job, previous=JobState.RUNNING.value):
+            return
         self._emit(
             EventKind.JOB_FAILED,
             engagement_id=job.engagement_id,

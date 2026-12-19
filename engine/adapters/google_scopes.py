@@ -42,13 +42,21 @@ def relax_oauthlib_token_scope() -> None:
     """
     os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
-# Minimum scopes required to query free/busy and create invite events.
-CALENDAR_REQUIRED_SCOPES: frozenset[str] = frozenset({CALENDAR_EVENTS})
+# Google documents different grants for freeBusy.query and events.insert.
+# Accept a broader permission if it was already granted, never request one.
+CALENDAR_REQUIRED_SCOPES = frozenset({CALENDAR_EVENTS, CALENDAR_FREEBUSY})
+_CALENDAR = "https://www.googleapis.com/auth/calendar"
+_CALENDAR_WRITE = {_CALENDAR, CALENDAR_EVENTS, f"{_CALENDAR}.events.owned"}
+_CALENDAR_AVAILABILITY = {
+    _CALENDAR, CALENDAR_FREEBUSY, f"{_CALENDAR}.readonly", f"{_CALENDAR}.events.freebusy",
+}
 
 
-def normalize_scopes(scopes: list[str] | tuple[str, ...] | None) -> list[str]:
+def normalize_scopes(scopes: list[str] | tuple[str, ...] | str | None) -> list[str]:
     if not scopes:
         return []
+    if isinstance(scopes, str):
+        scopes = scopes.split()
     out: list[str] = []
     seen: set[str] = set()
     for s in scopes:
@@ -60,11 +68,25 @@ def normalize_scopes(scopes: list[str] | tuple[str, ...] | None) -> list[str]:
     return out
 
 
-def has_calendar_scopes(scopes: list[str] | tuple[str, ...] | None) -> bool:
-    granted = set(normalize_scopes(scopes))
-    return CALENDAR_EVENTS in granted
+def has_calendar_scopes(scopes: list[str] | tuple[str, ...] | str | None) -> bool:
+    return not missing_calendar_scopes(scopes)
 
 
-def missing_calendar_scopes(scopes: list[str] | tuple[str, ...] | None) -> list[str]:
+def has_campaign_scopes(scopes: list[str] | tuple[str, ...] | str | None) -> bool:
+    """Sending a campaign and stopping it on a reply need both Gmail capabilities."""
     granted = set(normalize_scopes(scopes))
-    return sorted(s for s in (CALENDAR_EVENTS, CALENDAR_FREEBUSY) if s not in granted)
+    if granted.intersection({"https://mail.google.com/", "https://www.googleapis.com/auth/gmail.modify"}):
+        return True
+    return GMAIL_READONLY in granted and bool(
+        granted.intersection({GMAIL_SEND, "https://www.googleapis.com/auth/gmail.compose"})
+    )
+
+
+def missing_calendar_scopes(scopes: list[str] | tuple[str, ...] | str | None) -> list[str]:
+    granted = set(normalize_scopes(scopes))
+    missing = []
+    if not granted.intersection(_CALENDAR_WRITE):
+        missing.append(CALENDAR_EVENTS)
+    if not granted.intersection(_CALENDAR_AVAILABILITY):
+        missing.append(CALENDAR_FREEBUSY)
+    return missing

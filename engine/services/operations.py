@@ -59,6 +59,10 @@ class OperationsService:
         monthly_meeting_target: Optional[int] = None,
         price_per_outcome_cents: Optional[int] = None,
         monthly_budget_cents: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        status: str = "active",
+        metadata: Optional[dict] = None,
+        enforce_plan: bool = False,
     ) -> Engagement:
         eng = Engagement(
             id=id or _new_id("eng"),
@@ -69,8 +73,9 @@ class OperationsService:
             monthly_meeting_target=monthly_meeting_target,
             price_per_outcome_cents=price_per_outcome_cents,
             monthly_budget_cents=monthly_budget_cents,
+            status=status, metadata=metadata or {},
         )
-        self._store.save_engagement(eng)
+        self._store.save_engagement(eng, tenant_id=tenant_id, enforce_plan=enforce_plan)
         self._events.emit(
             Event(
                 id=_new_id("ev"),
@@ -107,7 +112,7 @@ class OperationsService:
             created_at=eng.created_at,
             metadata=eng.metadata,
         )
-        self._store.save_engagement(paused)
+        self._store.save_engagement(paused, tenant_id=self._store.get_engagement_tenant_id(engagement_id))
         self._events.emit(
             Event(id=_new_id("ev"), kind=EventKind.ENGAGEMENT_PAUSED, engagement_id=eng.id)
         )
@@ -166,6 +171,10 @@ class OperationsService:
         self._store.save_prospect(prospect)
         return prospect
 
+    def import_prospects(self, engagement_id: str, rows: list[dict], *, max_total: Optional[int] = None) -> int:
+        prospects = [Prospect(id=_new_id("p"), engagement_id=engagement_id, **row) for row in rows]
+        return self._store.import_prospects(engagement_id, prospects, max_total=max_total)
+
     def list_prospects(
         self,
         engagement_id: str,
@@ -187,10 +196,11 @@ class OperationsService:
         classification: str = "objection",
         job_id: Optional[str] = None,
         external_message_id: Optional[str] = None,
+        receipt_id: Optional[str] = None,
     ) -> Reply:
-        # Idempotency: if we already saw this external_message_id, return it.
-        if external_message_id is not None:
-            existing = self._store.get_reply_by_external_id(external_message_id)
+        # Provider receipts are deduplicated by mailbox. Manual imports use the campaign key.
+        if external_message_id is not None and receipt_id is None:
+            existing = self._store.get_reply_by_external_id(external_message_id, engagement_id=engagement_id)
             if existing is not None:
                 return existing
 
@@ -205,20 +215,21 @@ class OperationsService:
             status="pending",
             external_message_id=external_message_id,
         )
-        self._store.save_reply(reply)
-        self._events.emit(
-            Event(
-                id=_new_id("ev"),
-                kind=EventKind.EMAIL_REPLY_RECEIVED,
-                engagement_id=engagement_id,
-                prospect_id=prospect_id,
-                job_id=job_id,
-                payload={"classification": classification, "snippet_chars": len(snippet)},
-            )
+        event = Event(
+            id=_new_id("ev"), kind=EventKind.EMAIL_REPLY_RECEIVED,
+            engagement_id=engagement_id, prospect_id=prospect_id, job_id=job_id,
+            payload={"classification": classification, "snippet_chars": len(snippet)},
         )
+        if receipt_id is not None:
+            self._store.commit_inbound_reply(reply, event, receipt_id)
+            return reply
+        self._store.save_reply(reply)
+        self._events.emit(event)
         # Update the prospect status, if the prospect record exists.
         prospect = self._store.get_prospect(prospect_id)
-        if prospect is not None and prospect.status not in ("replied", "booked", "unsubscribed"):
+        if prospect and classification in ("unsubscribe", "do_not_contact"):
+            self._store.suppress_address(engagement_id, prospect.email or "")
+        elif prospect is not None and prospect.status not in ("replied", "booked", "unsubscribed", "dead"):
             updated = Prospect(
                 id=prospect.id,
                 engagement_id=prospect.engagement_id,
@@ -228,7 +239,7 @@ class OperationsService:
                 title=prospect.title,
                 raw=prospect.raw,
                 research=prospect.research,
-                status="unsubscribed" if classification == "unsubscribe" else "replied",
+                status="replied",
                 created_at=prospect.created_at,
             )
             self._store.save_prospect(updated)
@@ -244,70 +255,15 @@ class OperationsService:
         return self._store.list_replies(engagement_id, status=status, limit=limit)
 
     def update_reply_draft(self, reply_id: str, *, suggested_reply: str) -> Optional[Reply]:
-        existing = self._store.get_reply(reply_id)
-        if existing is None:
+        if not self._store.edit_pending_reply(reply_id, draft=suggested_reply):
             return None
-        updated = Reply(
-            id=existing.id,
-            engagement_id=existing.engagement_id,
-            prospect_id=existing.prospect_id,
-            job_id=existing.job_id,
-            snippet=existing.snippet,
-            classification=existing.classification,
-            suggested_reply=suggested_reply,
-            status=existing.status,
-            received_at=existing.received_at,
-            external_message_id=existing.external_message_id,
-        )
-        self._store.save_reply(updated)
-        return updated
+        return self._store.get_reply(reply_id)
 
-    def mark_reply_sent(self, reply_id: str) -> bool:
-        existing = self._store.get_reply(reply_id)
-        if existing is None or existing.status not in ("pending", "approved"):
-            return False
-        updated = Reply(
-            id=existing.id,
-            engagement_id=existing.engagement_id,
-            prospect_id=existing.prospect_id,
-            job_id=existing.job_id,
-            snippet=existing.snippet,
-            classification=existing.classification,
-            suggested_reply=existing.suggested_reply,
-            status="sent",
-            received_at=existing.received_at,
-            external_message_id=existing.external_message_id,
-        )
-        self._store.save_reply(updated)
-        self._events.emit(
-            Event(
-                id=_new_id("ev"),
-                kind=EventKind.REPLY_SENT,
-                engagement_id=existing.engagement_id,
-                prospect_id=existing.prospect_id,
-                payload={"reply_id": reply_id},
-            )
-        )
-        return True
+    def mark_reply_sent(self, reply_id: str, *, body: Optional[str] = None) -> bool:
+        return self._store.finalize_reply(reply_id, body=body)
 
     def discard_reply(self, reply_id: str) -> bool:
-        existing = self._store.get_reply(reply_id)
-        if existing is None:
-            return False
-        updated = Reply(
-            id=existing.id,
-            engagement_id=existing.engagement_id,
-            prospect_id=existing.prospect_id,
-            job_id=existing.job_id,
-            snippet=existing.snippet,
-            classification=existing.classification,
-            suggested_reply=existing.suggested_reply,
-            status="discarded",
-            received_at=existing.received_at,
-            external_message_id=existing.external_message_id,
-        )
-        self._store.save_reply(updated)
-        return True
+        return self._store.edit_pending_reply(reply_id, discard=True)
 
     # ─── Meetings ───────────────────────────────────────────────────────
 
@@ -335,7 +291,9 @@ class OperationsService:
             status="booked",
             notes=notes,
         )
-        self._store.save_meeting(meeting)
+        meeting, created = self._store.book_meeting_once(meeting)
+        if not created:
+            return meeting
         self._events.emit(
             Event(
                 id=_new_id("ev"),

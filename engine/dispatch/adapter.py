@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Any, Optional
 
 from engine.core.protocols import AdapterContext
@@ -54,21 +55,35 @@ class SmartRoutedEmailAdapter:
         )
         payload_in = job.payload if isinstance(job.payload, dict) else {}
         recipient_email = payload_in.get("to_email") or payload_in.get("to")
+        campaign = self._store.get_engagement(job.engagement_id, tenant_id=tenant_id)
+        if not campaign or campaign.status != "active":
+            return AdapterResultData.fail("Campaign is not active.", policy_blocked=True)
+        preflight = (campaign.metadata or {}).get("deliverability_preflight") or {}
+        if preflight and preflight.get("is_safe_to_send") is not True:
+            return AdapterResultData.fail("Review the domain checks before sending.", policy_blocked=True)
         mailbox = await router.get_next_available_mailbox(
-            tenant_id=tenant_id, recipient_email=recipient_email
+            tenant_id=tenant_id, recipient_email=recipient_email, sending_domain=preflight.get("domain") or "",
         )
         if mailbox is None:
-            return AdapterResultData.fail("no healthy mailbox available for tenant", retryable=True)
+            return AdapterResultData.fail("no healthy mailbox available for tenant", policy_blocked=True)
 
         payload = dict(job.payload)
         payload.setdefault("tenant_id", tenant_id)
-        payload.setdefault("engagement_id", job.engagement_id)
+        payload["engagement_id"] = job.engagement_id
         payload.setdefault("campaign_id", job.engagement_id)
         payload.setdefault("agent_id", job.agent_id)
-        payload.setdefault("job_id", job.id)
-        payload.setdefault("prospect_id", job.prospect_id)
+        payload["job_id"] = job.id
+        payload["prospect_id"] = job.prospect_id
         payload["mailbox_id"] = mailbox.id
 
+        # Keep the provider receipt and retry policy rather than collapsing
+        # dry runs, definite errors and unknown delivery to the same boolean.
+        if isinstance(self._provider, SMTPProvider):
+            result = await self._provider.deliver(mailbox_id=mailbox.id, payload=payload)
+            result.output["mailbox_id"] = mailbox.id
+            if result.output.get("not_before"):
+                job.not_before = datetime.fromisoformat(result.output["not_before"])
+            return result
         sent = await router.dispatch_email(mailbox_id=mailbox.id, payload=payload)
         if not sent:
             fresh = self._store.get_mailbox(mailbox.id) if self._store is not None else None

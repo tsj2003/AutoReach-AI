@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
 
 from engine.core.state import JobState
@@ -86,11 +84,8 @@ def test_reply_send_retries_after_failed_job(reply_context, monkeypatch):
         )
     )
 
-    class FakeMailbox:
-        id = "mb-1"
-        email_address = "sender@example.com"
-
-    store.list_mailboxes = MagicMock(return_value=[FakeMailbox()])
+    from engine.auth.mailbox_models import Mailbox
+    store.save_mailbox(Mailbox(id="mb-1", tenant_id="t1", email_address="sender@example.com"))
 
     adapter_result = AdapterResultData.ok(dry_run=True, sent=False)
 
@@ -105,6 +100,13 @@ def test_reply_send_retries_after_failed_job(reply_context, monkeypatch):
     )
 
     sender = ReplySender(store=store, events=events, ledger=ledger)
+    assert sender.send(reply, "body", tenant_id="t1") is False
+    assert store.get_job(job_id).state == JobState.FAILED.value
+    assert store.get_job(job_id).last_error == "preview_only"
+    assert not list(events.list_recent(engagement_id=reply.engagement_id, kind="reply.sent"))
+
+    monkeypatch.delenv("AUTOREACH_GMAIL_DRY_RUN")
+    adapter_result = AdapterResultData.ok(dry_run=False, sent=True, gmail_message_id="fixture")
     assert sender.send(reply, "body", tenant_id="t1") is True
     job = store.get_job(job_id)
     assert job.state == JobState.SUCCEEDED.value

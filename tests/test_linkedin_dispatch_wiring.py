@@ -150,7 +150,7 @@ def test_outbound_plans_email_not_linkedin_even_with_seat(monkeypatch):
 
     ctx = MagicMock()
     ctx.get_engagement.return_value = engagement
-    ctx.list_recent_events.return_value = []
+    ctx.sequence_progress.return_value = (0, [])
     ctx.list_prospects.side_effect = lambda *a, **k: [prospect] if k.get("status") == "new" else []
     ctx._store = store
 

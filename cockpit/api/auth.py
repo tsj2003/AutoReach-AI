@@ -19,6 +19,7 @@ from pydantic import BaseModel, field_validator
 
 from cockpit.api.deps import get_current_user, get_store
 from cockpit.api.ratelimit import rate_limit
+from engine.policies.plan_limits import effective_plan as _effective_plan
 from engine.auth import (
     CurrentUser,
     Tenant,
@@ -112,25 +113,6 @@ class MeResponse(BaseModel):
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
-
-
-def _effective_plan(tenant) -> str:
-    """
-    The plan a tenant is actually entitled to right now.
-
-    During an active trial, `trial_ends_at` is in the future and tenant.plan is
-    the trial tier (pro). Once the trial lapses without a paid upgrade (paid
-    upgrades clear trial_ends_at), the effective plan falls back to 'free'.
-    """
-    if tenant is None:
-        return "free"
-    trial_ends = getattr(tenant, "trial_ends_at", None)
-    if trial_ends is not None:
-        if trial_ends.tzinfo is None:
-            trial_ends = trial_ends.replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) >= trial_ends:
-            return "free"
-    return tenant.plan
 
 
 def _make_tokens(user: User, plan: str) -> TokenResponse:

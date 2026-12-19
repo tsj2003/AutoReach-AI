@@ -15,7 +15,9 @@ POST   /api/campaigns/{id}/reject-job/{job_id}
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -51,7 +53,7 @@ class CampaignCreate(BaseModel):
     message_mode: Optional[str] = "ai"
     tone: Optional[str] = "conversational"
     goal: Optional[str] = "book_meeting"
-    agent_type: Optional[str] = "autopilot"
+    agent_type: Optional[str] = "copilot"
     min_lead_score: Optional[float] = 0.6
     skip_invitation_after_days: Optional[int] = 7
     split_linkedin_messages: Optional[bool] = False
@@ -63,6 +65,7 @@ class CampaignCreate(BaseModel):
     target_company_types: Optional[list[str]] = None
     search_keywords: Optional[list[str]] = None
     source_website: Optional[str] = None
+    start_paused: bool = False
     auto_discover_people: bool = True
     discovery_cap: Optional[int] = None
 
@@ -198,13 +201,6 @@ def _linkedin_paused_sequence(sequence: list | None) -> bool:
     return saw_block and not saw_email
 
 
-def _execution_mode_label(metadata: dict) -> str:
-    reply = str(metadata.get("reply_mode") or "hitl").strip().lower()
-    if reply in {"auto", "full_auto", "autonomous"}:
-        return "Full Auto"
-    return "AI Copilot"
-
-
 def _eng_to_dict(eng, report=None):
     metadata = dict(getattr(eng, "metadata", {}) or {})
     signal_matrix = dict(metadata.get("signal_matrix") or {})
@@ -222,12 +218,13 @@ def _eng_to_dict(eng, report=None):
         "sequence": sequence,
         "channels": _channels_from_sequence(sequence),
         "linkedin_paused": _linkedin_paused_sequence(sequence),
-        "execution_mode": _execution_mode_label(metadata),
-        "reply_mode": metadata.get("reply_mode", "hitl"),
+        "execution_mode": "Human approval",
+        "reply_mode": "hitl",
+        "requested_reply_mode": metadata.get("reply_mode", "hitl"),
         "message_mode": metadata.get("message_mode", "ai"),
         "tone": metadata.get("tone", "conversational"),
         "goal": metadata.get("goal", "book_meeting"),
-        "agent_type": metadata.get("agent_type", "autopilot"),
+        "agent_type": metadata.get("agent_type", "copilot"),
         "min_lead_score": metadata.get("min_lead_score", 0.6),
         "skip_invitation_after_days": metadata.get("skip_invitation_after_days", 7),
         "split_linkedin_messages": metadata.get("split_linkedin_messages", False),
@@ -284,30 +281,25 @@ def create_campaign(
     ops=Depends(get_ops),
     store=Depends(get_store),
 ):
-    # M5: enforce plan campaign cap.
-    from engine.policies import get_plan_limits
-    limits = get_plan_limits(current_user.plan)
-    existing = [e for e in store.list_engagements(tenant_id=current_user.tenant_id)
-                if e.status != "cancelled"]
-    if len(existing) >= limits.max_campaigns:
-        raise HTTPException(
-            403,
-            f"Plan '{limits.plan}' allows {limits.max_campaigns} campaign(s). Upgrade to add more.",
-        )
-    # M5: personalization gated by plan.
-    personalize = body.personalize_enabled and limits.personalization
+    from engine.policies.plan_limits import CampaignLimitExceeded, get_plan_limits
 
-    eng = ops.create_engagement(
-        customer_name=body.customer_name,
-        offer=body.offer,
-        icp_description=body.icp_description,
-        booking_url=body.booking_url,
-        monthly_meeting_target=body.monthly_meeting_target,
-        price_per_outcome_cents=body.price_per_outcome_cents,
-        monthly_budget_cents=body.monthly_budget_cents,
-    )
-    eng = replace(eng, metadata=_campaign_metadata(body))
-    store.save_engagement(eng, tenant_id=current_user.tenant_id)
+    # The store checks the current workspace cap in the same transaction as the insert.
+    personalize = body.personalize_enabled and get_plan_limits(current_user.plan).personalization
+    try:
+        eng = ops.create_engagement(
+            customer_name=body.customer_name,
+            offer=body.offer,
+            icp_description=body.icp_description,
+            booking_url=body.booking_url,
+            monthly_meeting_target=body.monthly_meeting_target,
+            price_per_outcome_cents=body.price_per_outcome_cents,
+            monthly_budget_cents=body.monthly_budget_cents,
+            status="paused" if body.start_paused else "active",
+            tenant_id=current_user.tenant_id, enforce_plan=True,
+            metadata=_campaign_metadata(body),
+        )
+    except CampaignLimitExceeded as exc:
+        raise HTTPException(403, str(exc)) from exc
 
     ops.create_agent(
         engagement_id=eng.id,
@@ -327,7 +319,7 @@ def create_campaign(
             "message_mode": body.message_mode or "ai",
             "tone": body.tone or "conversational",
             "goal": body.goal or "book_meeting",
-            "agent_type": body.agent_type or "autopilot",
+            "agent_type": body.agent_type or "copilot",
             "min_lead_score": body.min_lead_score if body.min_lead_score is not None else 0.6,
             "skip_invitation_after_days": body.skip_invitation_after_days if body.skip_invitation_after_days is not None else 7,
             "split_linkedin_messages": bool(body.split_linkedin_messages),
@@ -335,7 +327,7 @@ def create_campaign(
         },
     )
     created = _eng_to_dict(eng)
-    if body.auto_discover_people:
+    if body.auto_discover_people and not body.start_paused:
         from engine.services.people_discovery import kickoff_campaign_people_discovery
 
         discovery = kickoff_campaign_people_discovery(
@@ -368,6 +360,28 @@ def get_campaign_prompt_templates(
     return {"count": len(templates), "templates": templates}
 
 
+@router.get("/{campaign_id}/export")
+def export_campaign(
+    campaign_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    store=Depends(get_store),
+):
+    """One read-only handoff snapshot. No tokens, mail contents or raw provider responses."""
+    from fastapi.responses import StreamingResponse
+    from urllib.parse import quote
+
+    if not store.get_engagement(campaign_id, tenant_id=current_user.tenant_id):
+        raise HTTPException(404, "Campaign not found")
+    return StreamingResponse(
+        store.campaign_export(campaign_id, current_user.tenant_id),
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''attainly-{quote(campaign_id, safe='')}.json",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @router.get("/{campaign_id}")
 def get_campaign(
     campaign_id: str,
@@ -393,8 +407,18 @@ def get_campaign(
         **_eng_to_dict(eng, report),
         "agents": [{"id": a.id, "runner_kind": a.runner_kind, "status": a.status, "config": dict(a.config)}
                    for a in store.list_agents(campaign_id)],
-        "prospect_count": len(list(store.list_prospects(campaign_id, limit=10_000))),
-        "pending_replies": len(list(store.list_replies(campaign_id, status="pending"))),
+        "prospect_count": store.prospect_counts(campaign_id)[0],
+        "audience_confirmed": store.audience_confirmed(campaign_id),
+        "delivery_reviews": [
+            {"id": p.id, "email": p.email}
+            for p in store.list_prospects(campaign_id, status="delivery_review", limit=50)
+        ],
+        "delivery_unknown": [
+            {"id": j.id, "prospect_id": j.prospect_id, "to_email": j.payload.get("to_email"),
+             "updated_at": j.updated_at.isoformat(), "detail": j.last_error}
+            for j in store.list_jobs_by_state("delivery_unknown", engagement_id=campaign_id)
+        ],
+        "pending_replies": store.count_replies(campaign_id, status="pending"),
         "events": recent_events,
         "jobs_awaiting_approval": jobs_awaiting,
     }
@@ -655,21 +679,6 @@ def discover_campaign_people(
         "with_email": result.get("with_email", 0),
         "prospects": result.get("prospects") or [],
     })
-    from engine.debug_agent import agent_debug
-    agent_debug(
-        "E",
-        "campaigns.py:discover_campaign_people",
-        "discover result",
-        {
-            "campaign_id": campaign_id,
-            "ok": payload["ok"],
-            "created_count": payload["created_count"],
-            "with_email": payload["with_email"],
-            "queued": bool((result.get("people_discovery") or {}).get("queued")),
-            "status": (result.get("people_discovery") or {}).get("status"),
-            "message": str((result.get("people_discovery") or {}).get("message") or "")[:160],
-        },
-    )
     return payload
 
 
@@ -684,6 +693,8 @@ def patch_campaign(
     eng = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
     if not eng:
         raise HTTPException(404, "Campaign not found")
+    if eng.status == "cancelled":
+        raise HTTPException(409, "Archived campaigns cannot be edited.")
     if body.status is not None and body.status not in _ALLOWED_CAMPAIGN_STATUSES:
         raise HTTPException(
             400,
@@ -770,17 +781,8 @@ def pause_campaign(
     eng = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
     if not eng:
         raise HTTPException(404, "Campaign not found")
-    from engine.core.types import Engagement as _Eng
-    updated = _Eng(
-        id=eng.id, customer_name=eng.customer_name, offer=eng.offer,
-        icp_description=eng.icp_description, icp_filters=eng.icp_filters,
-        booking_url=eng.booking_url,
-        monthly_meeting_target=eng.monthly_meeting_target,
-        price_per_outcome_cents=eng.price_per_outcome_cents,
-        monthly_budget_cents=eng.monthly_budget_cents,
-        status="paused", created_at=eng.created_at, metadata=eng.metadata,
-    )
-    store.save_engagement(updated, tenant_id=current_user.tenant_id)
+    if not store.set_campaign_status(campaign_id, tenant_id=current_user.tenant_id, status="paused"):
+        raise HTTPException(409, "The campaign is no longer available.")
     return {"ok": True, "id": campaign_id, "status": "paused"}
 
 
@@ -796,17 +798,8 @@ def resume_campaign(
         raise HTTPException(404, "Campaign not found")
     if eng.status == "cancelled":
         raise HTTPException(400, "Cannot resume a cancelled campaign")
-    from engine.core.types import Engagement as _Eng
-    updated = _Eng(
-        id=eng.id, customer_name=eng.customer_name, offer=eng.offer,
-        icp_description=eng.icp_description, icp_filters=eng.icp_filters,
-        booking_url=eng.booking_url,
-        monthly_meeting_target=eng.monthly_meeting_target,
-        price_per_outcome_cents=eng.price_per_outcome_cents,
-        monthly_budget_cents=eng.monthly_budget_cents,
-        status="active", created_at=eng.created_at, metadata=eng.metadata,
-    )
-    store.save_engagement(updated, tenant_id=current_user.tenant_id)
+    if not store.set_campaign_status(campaign_id, tenant_id=current_user.tenant_id, status="active"):
+        raise HTTPException(409, "The campaign is no longer available.")
     return {"ok": True, "id": campaign_id, "status": "active"}
 
 
@@ -822,17 +815,18 @@ def _normalize_sequence(values: list[dict[str, Any]] | None) -> list[dict[str, A
         channel = str(raw.get("channel") or "").strip().lower()
         if not channel:
             channel = "email" if kind.lower() == "email" else ("linkedin" if kind else "email")
-        wait = raw.get("wait_days")
-        if wait is None:
-            wait = raw.get("delay_days")
-        if wait is None:
-            delay_text = str(raw.get("delay") or "")
-            digits = "".join(ch for ch in delay_text if ch.isdigit())
-            wait = int(digits) if digits else 0
+        wait = next((raw[key] for key in ("wait_days", "delay_days", "delay")
+                     if raw.get(key) is not None and raw.get(key) != ""), 3 if i else 0)
+        # Older wizards used "Day 4". Never silently turn a typo into an immediate send.
+        match = re.fullmatch(r"(?:day +)?([0-9]+)(?: +days?)?", str(wait).strip(), re.IGNORECASE)
+        if not match:
+            raise HTTPException(422, "Enter a whole number of days, zero or more, for each delay.")
         try:
-            wait_days = max(0, int(wait or 0))
-        except (TypeError, ValueError):
-            wait_days = 0
+            wait_days = int(match.group(1))
+            # The due-work query computes today's cutoff minus the delay.
+            datetime.now(timezone.utc) - timedelta(days=wait_days)
+        except (ValueError, OverflowError):
+            raise HTTPException(422, "Follow-up delay exceeds the scheduling range.") from None
         step = {
             "step": raw.get("step") or i + 1,
             "type": kind or "email",
@@ -1002,16 +996,8 @@ def delete_campaign(
     eng = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
     if not eng:
         raise HTTPException(404, "Campaign not found")
-    from engine.core.types import Engagement as _Eng
-    cancelled = _Eng(
-        id=eng.id, customer_name=eng.customer_name, offer=eng.offer,
-        icp_description=eng.icp_description, icp_filters=eng.icp_filters,
-        booking_url=eng.booking_url, monthly_meeting_target=eng.monthly_meeting_target,
-        price_per_outcome_cents=eng.price_per_outcome_cents,
-        monthly_budget_cents=eng.monthly_budget_cents,
-        status="cancelled", created_at=eng.created_at, metadata=eng.metadata,
-    )
-    store.save_engagement(cancelled, tenant_id=current_user.tenant_id)
+    if not store.set_campaign_status(campaign_id, tenant_id=current_user.tenant_id, status="cancelled"):
+        raise HTTPException(409, "The campaign is no longer available.")
 
 
 @router.post("/{campaign_id}/tick")
@@ -1060,7 +1046,12 @@ def poll_replies(
         raise HTTPException(400, "Gmail reply detector not configured")
     result = detector.poll(campaign_id)
     return {
-        "ok": True,
+        "ok": not result.errors and not result.token_invalid,
+        "threads_polled": result.threads_polled,
+        "bounces_detected": result.bounces_detected,
+        "duplicates_skipped": result.duplicates_skipped,
+        "orphaned": result.orphaned,
+        "local_decisions": result.local_decisions,
         "prospects_scanned": result.prospects_scanned,
         "replies_recorded": result.replies_recorded,
         "auto_responders": result.auto_responders,
@@ -1077,53 +1068,32 @@ def approve_job(
     store=Depends(get_store),
     runtime=Depends(get_runtime),
 ):
-    if not store.get_engagement(campaign_id, tenant_id=current_user.tenant_id):
+    campaign = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
+    if not campaign:
         raise HTTPException(404, "Campaign not found")
+    if campaign.status != "active":
+        raise HTTPException(409, "Campaign is not active. Nothing was sent.")
     ok = runtime.approve_job(
         job_id,
         tenant_id=current_user.tenant_id,
         engagement_id=campaign_id,
     )
     if not ok:
-        raise HTTPException(400, "Job not found or not awaiting approval")
+        raise HTTPException(409, "Draft is no longer awaiting approval or has changed.")
     job = store.get_job(job_id)
     payload = dict(getattr(job, "payload", None) or {}) if job else {}
     state = getattr(job, "state", None)
-    sent = state == "succeeded"
-    mailbox_id = payload.get("mailbox_id")
-    result = getattr(job, "result", None) if job else None
-    if isinstance(result, dict):
-        mailbox_id = mailbox_id or result.get("mailbox_id")
-    mailbox_flags = {}
-    if mailbox_id:
-        mailbox = store.get_mailbox(mailbox_id)
-        if mailbox is not None:
-            creds = dict(mailbox.credentials_json or {})
-            mailbox_flags = {
-                "has_refresh_token": bool(str(creds.get("refresh_token") or "").strip()),
-                "has_access_token": bool(str(creds.get("token") or creds.get("access_token") or "").strip()),
-                "mailbox_status": mailbox.status,
-                "last_error": str(mailbox.last_error or "")[:160],
-                "emails_sent_today": mailbox.emails_sent_today,
-            }
-    debug = {
-        "job_id": job_id,
-        "state": state,
-        "sent": sent,
-        "mailbox_id": mailbox_id,
-        **mailbox_flags,
-        "error": getattr(job, "last_error", None) if job and not sent else None,
-    }
-    from engine.debug_agent import agent_debug
-    agent_debug("D", "campaigns.py:approve_job", "approve result", debug)
+    result = dict(getattr(job, "result", {}) or {})
+    dry_run = result.get("dry_run") is True
+    sent = state == "succeeded" and result.get("sent") is True and not dry_run
     return {
         "ok": True,
         "sent": sent,
+        "dry_run": dry_run,
         "state": state,
         "channel": payload.get("channel") or "email",
-        "mailbox_id": mailbox_id,
+        "mailbox_id": result.get("mailbox_id") or payload.get("mailbox_id"),
         "error": getattr(job, "last_error", None) if job and not sent else None,
-        "debug": debug,
     }
 
 
@@ -1180,6 +1150,7 @@ def rerun_job(
     job_id: str,
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
+    ledger=Depends(get_ledger),
 ):
     """Re-run the AI draft for a pending job (re-personalize + re-score)."""
     eng = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
@@ -1194,31 +1165,42 @@ def rerun_job(
     from engine.adapters.email_merge import copy_quality_error, merge_email_copy
     from engine.llm.factory import build_llm_client
     from engine.llm.personalizer import personalize_outbound
-    from engine.services.ai_email_critic import build_ai_critic
     from engine.services.deliverability_guardian import DeliverabilityGuardian
 
     payload = dict(job.payload or {})
     prospect = store.get_prospect(job.prospect_id) if job.prospect_id else None
     research, grounding = _evidence_terms(prospect)
 
-    pres = personalize_outbound(
-        offer=payload.get("offer", eng.offer or ""),
-        name=payload.get("to_name") or payload.get("full_name") or "",
-        company=payload.get("company", ""),
-        title=payload.get("title", ""),
-        research=research or payload.get("icp_fact") or "",
-        subject_template=payload.get("subject_template", "Quick question for {first_name}"),
-        body_template=payload.get("body_template", "Hi {first_name}, {offer}"),
-        prospect_fields={
-            "full_name": payload.get("full_name") or payload.get("to_name") or "",
-            "first_name": payload.get("first_name") or "",
-            "company": payload.get("company") or "",
-            "title": payload.get("title") or "",
-            "icp_fact": payload.get("icp_fact") or "",
-            "raw": payload.get("raw") if isinstance(payload.get("raw"), dict) else {},
-        },
-        client=build_llm_client(),
+    from engine.llm.metering import metered_draft
+
+    client = build_llm_client()
+    if not client.has_api_key:
+        raise HTTPException(409, "AI drafting is unavailable. Your existing draft is unchanged.")
+    pres = metered_draft(
+        lambda: personalize_outbound(
+            offer=payload.get("offer", eng.offer or ""),
+            name=payload.get("to_name") or payload.get("full_name") or "",
+            company=payload.get("company", ""),
+            title=payload.get("title", ""),
+            research=research or payload.get("icp_fact") or "",
+            subject_template=payload.get("subject_template", "Quick question for {first_name}"),
+            body_template=payload.get("body_template", "Hi {first_name}, {offer}"),
+            prospect_fields={
+                "full_name": payload.get("full_name") or payload.get("to_name") or "",
+                "first_name": payload.get("first_name") or "",
+                "company": payload.get("company") or "",
+                "title": payload.get("title") or "",
+                "icp_fact": payload.get("icp_fact") or "",
+                "raw": payload.get("raw") if isinstance(payload.get("raw"), dict) else {},
+            },
+            client=client,
+        ),
+        ledger=ledger, engagement_id=campaign_id, purpose="draft_rerun", job_id=job_id,
     )
+    if pres is None:
+        raise HTTPException(409, "No campaign drafting budget remains. Your draft is unchanged.")
+    if pres.fallback_used:
+        raise HTTPException(502, "AI did not produce a new draft. Your draft is unchanged.")
     payload["subject"] = pres.subject
     payload["body_text"] = pres.body_text
     payload["personalized"] = not pres.fallback_used
@@ -1233,7 +1215,7 @@ def rerun_job(
         payload["copy_quality_error"] = quality_error
     else:
         payload.pop("copy_quality_error", None)
-    risk = DeliverabilityGuardian(llm_critic=build_ai_critic()).score(
+    risk = DeliverabilityGuardian().score(
         subject=rendered_subject,
         body=rendered_body,
         grounded_evidence=grounding or None,
@@ -1241,7 +1223,9 @@ def rerun_job(
     )
     payload["deliverability_risk"] = risk.as_dict()
     job.payload = payload
-    store.save_job(job)
+    job.last_error = quality_error or None
+    if not store.update_job_if_current(job, previous="awaiting_approval"):
+        raise HTTPException(409, "Draft changed. Reload it before editing again.")
     return {
         "ok": True,
         "subject": rendered_subject,
@@ -1274,7 +1258,6 @@ def edit_job(
         raise HTTPException(400, "Job is not awaiting approval")
 
     from engine.adapters.email_merge import copy_quality_error, merge_email_copy
-    from engine.services.ai_email_critic import build_ai_critic
     from engine.services.deliverability_guardian import DeliverabilityGuardian
 
     payload = dict(job.payload or {})
@@ -1293,14 +1276,16 @@ def edit_job(
         payload["copy_quality_error"] = quality_error
     else:
         payload.pop("copy_quality_error", None)
-    risk = DeliverabilityGuardian(llm_critic=build_ai_critic()).score(
+    risk = DeliverabilityGuardian().score(
         subject=rendered_subject,
         body=rendered_body,
         fallback_used=bool(payload.get("fallback_used")),
     )
     payload["deliverability_risk"] = risk.as_dict()
     job.payload = payload
-    store.save_job(job)
+    job.last_error = quality_error or None
+    if not store.update_job_if_current(job, previous="awaiting_approval"):
+        raise HTTPException(409, "Draft changed. Reload it before editing again.")
     return {
         "ok": True,
         "copy_quality_error": quality_error,

@@ -24,7 +24,6 @@ from engine.adapters.gmail_token_store import (
     build_google_credentials,
     gmail_credentials_are_sendable,
 )
-from engine.debug_agent import agent_debug
 from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES
 
 logger = logging.getLogger(__name__)
@@ -55,19 +54,6 @@ class DbTokenStore:
         info.setdefault("client_id", mailbox.oauth_client_id or "")
         info.setdefault("client_secret", mailbox.oauth_client_secret or "")
         ok, reason = gmail_credentials_are_sendable(info)
-        agent_debug(
-            "A",
-            "db_token_store.py:load",
-            "mailbox load flags",
-            {
-                "mailbox_id": self._mailbox_id,
-                "has_refresh_token": bool(str(info.get("refresh_token") or "").strip()),
-                "has_access_token": bool(str(info.get("token") or info.get("access_token") or "").strip()),
-                "sendable": ok,
-                "reason": (reason or "")[:160],
-                "cred_keys": sorted(list(info.keys())),
-            },
-        )
         if not ok:
             self._record_send_error(reason)
             raise TokenInvalid(reason)

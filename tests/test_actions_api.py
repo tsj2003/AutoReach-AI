@@ -44,7 +44,8 @@ def test_approve(ctx):
     jid = seed()
     r = client.post(f"/api/campaigns/{cid}/approve-job/{jid}", headers=owner)
     assert r.status_code == 200, r.text
-    assert r.json()["sent"] is True
+    assert r.json()["dry_run"] is True
+    assert r.json()["sent"] is False
     job = store.get_job(jid)
     assert job.state == "succeeded"
     assert "{first_name}" not in (job.payload.get("subject") or "")
@@ -70,7 +71,27 @@ def test_snooze_sets_until_and_keeps_awaiting(ctx):
     assert job.payload.get("snoozed_until")
 
 
-def test_rerun_redrafts_and_scores(ctx):
+def test_rerun_preserves_existing_draft_when_ai_is_disabled(ctx, monkeypatch):
+    client, owner, cid, store, _, seed = ctx
+    jid = seed("job-no-ai")
+    prior = store.get_job(jid)
+    for name in ("OPENAI_API_KEY", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    r = client.post(f"/api/campaigns/{cid}/rerun-job/{jid}", headers=owner)
+    assert r.status_code == 409
+    assert store.get_job(jid).payload == prior.payload
+
+
+def test_rerun_redrafts_and_scores(ctx, monkeypatch):
+    from engine.llm.gemini import GeminiResult, GeminiUsage
+    class DraftModel:
+        has_api_key = True
+
+        def generate_json(self, **kwargs):
+            return GeminiResult({"subject": "Question for Jo", "body": "Jo, can we discuss the schedule?"},
+                                "{}", "gemini-3.5-flash-lite", GeminiUsage(1000, 100, 1100))
+
+    monkeypatch.setattr("engine.llm.factory.build_llm_client", DraftModel)
     client, owner, cid, store, _, seed = ctx
     jid = seed("job-rr")
     r = client.post(f"/api/campaigns/{cid}/rerun-job/{jid}", headers=owner)

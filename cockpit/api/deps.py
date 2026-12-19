@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from fastapi import Depends, Request
+
+from engine.policies.plan_limits import effective_plan
 
 from engine.auth import CurrentUser
 from engine.auth.jwt_bearer import get_current_user_dep
 from engine.services import OperationsService, PnLService
 
 
-def get_current_user(user: CurrentUser = Depends(get_current_user_dep)) -> CurrentUser:
-    return user
+def get_current_user(request: Request, user: CurrentUser = Depends(get_current_user_dep)) -> CurrentUser:
+    # Trial expiry and purchases take effect while the operator stays signed in.
+    plan = effective_plan(request.app.state.store.get_tenant(user.tenant_id))
+    return user if plan == user.plan else replace(user, plan=plan)
 
 
 def get_store(request: Request):

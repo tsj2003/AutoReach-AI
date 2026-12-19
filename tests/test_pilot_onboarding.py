@@ -16,13 +16,14 @@ def mock_dns_resolver():
 @pytest.mark.asyncio
 async def test_preflight_fails_missing_dmarc(mock_dns_resolver):
     """Forces the preflight to fail closed if DMARC is missing (crucial for Google sender rules)."""
+    from dns.resolver import NoAnswer
     # Simulate SPF passes, but DMARC throws an exception/fails
     async def mock_resolve_side_effect(qname, rdtype):
         if rdtype == 'TXT' and not qname.startswith('_dmarc'):
             mock_record = MagicMock()
             mock_record.strings = [b"v=spf1 include:_spf.google.com ~all"]
             return [mock_record]
-        raise Exception("DNS query failed") # Simulating no DMARC record
+        raise NoAnswer()
 
     mock_dns_resolver.side_effect = mock_resolve_side_effect
 

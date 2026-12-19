@@ -23,7 +23,7 @@ Extra extracted fields (best-effort, may be empty):
 
 Failure mode
 ------------
-Any Gemini failure → safe default: ('objection', '', fallback_used=True).
+Provider or decoding failures leave the message in needs_review with an empty draft.
 Never raises, never blocks the pipeline.
 """
 
@@ -105,10 +105,10 @@ Draft a SHORT (max 4 sentences) suggested_reply:
                       booking_url is set, reference it. Prefer concrete slots
                       over generic "let me know what works".
   - objection:      acknowledge briefly, keep the door open, don't beg.
-  - not_interested: "Understood — thanks for the reply. I'll close the loop here."
+  - not_interested: leave empty ("").
   - out_of_office:  leave empty ("") — we just reschedule.
   - referral:       brief, gracious; ask for a warm intro to the referred person.
-  - do_not_contact: "Thanks for letting me know — I've removed you. Best of luck."
+  - do_not_contact: leave empty ("").
   - auto:           leave empty ("").
 
 Hard rules: never invent facts, no exclamation marks, never say you're an AI,
@@ -141,7 +141,7 @@ def _fallback(
     cb: Optional[CostBreakdown] = None,
 ) -> ClassificationResult:
     return ClassificationResult(
-        classification="objection",
+        classification="needs_review",
         suggested_reply="",
         fallback_used=True,
         error=error,
@@ -200,7 +200,7 @@ def _classify_and_draft_impl(
         )
 
     suggested = str(result.data.get("suggested_reply") or "").strip()
-    if classification in ("auto", "out_of_office"):
+    if classification in ("auto", "out_of_office", "do_not_contact", "unsubscribe", "not_interested"):
         suggested = ""  # never auto-reply to bots / OOO
 
     # Best-effort structured extraction with regex backstops.

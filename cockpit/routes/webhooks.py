@@ -108,9 +108,12 @@ async def calcom_booking_webhook(
 
     # Parse start time — Cal.com sends ISO 8601 UTC.
     try:
-        if start_time_raw.endswith("Z"):
-            start_time_raw = start_time_raw[:-1] + "+00:00"
-        scheduled_for = datetime.fromisoformat(start_time_raw).astimezone(timezone.utc)
+        if not isinstance(start_time_raw, str):
+            raise ValueError("An ISO timestamp is required")
+        parsed = datetime.fromisoformat(start_time_raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("Start time must include a UTC offset")
+        scheduled_for = parsed.astimezone(timezone.utc)
     except (ValueError, TypeError) as exc:
         raise HTTPException(400, f"Invalid startTime format: {exc}")
 
@@ -121,29 +124,6 @@ async def calcom_booking_webhook(
     attendee_emails = [a.get("email", "").strip().lower() for a in attendees if a.get("email")]
     scope = _extract_booking_scope(payload, booking)
 
-    if trigger == "BOOKING_CANCELLED":
-        return _handle_cancellation(
-            store,
-            ops,
-            attendee_emails,
-            booking_uid,
-            scope=scope,
-            production_mode=production_mode,
-        )
-
-    if trigger == "BOOKING_RESCHEDULED":
-        # Treat rescheduled as cancel old + create new (simpler state).
-        _handle_cancellation(
-            store,
-            ops,
-            attendee_emails,
-            booking_uid,
-            scope=scope,
-            production_mode=production_mode,
-        )
-        # Fall through to create the new booking.
-
-    # BOOKING_CREATED (or rescheduled-new)
     booked = []
     engagements = _candidate_engagements(
         store,
@@ -161,27 +141,25 @@ async def calcom_booking_webhook(
             "message": "No tenant or campaign scope found in webhook metadata",
         })
 
-    for email in attendee_emails:
-        for eng, tenant_id in engagements:
-            prospects = list(store.list_prospects(eng.id, limit=10_000, tenant_id=tenant_id))
-            for p in prospects:
-                if (p.email or "").lower() == email and p.status not in ("unsubscribed", "booked"):
-                    meeting = ops.book_meeting(
-                        engagement_id=eng.id,
-                        prospect_id=p.id,
-                        scheduled_for=scheduled_for,
-                        notes=f"Cal.com booking: {title} (uid={booking_uid})",
-                    )
-                    booked.append({
-                        "engagement_id": eng.id,
-                        "prospect_id": p.id,
-                        "meeting_id": meeting.id,
-                    })
-                    logger.info(
-                        "Cal.com booking booked: %s → engagement=%s prospect=%s",
-                        email, eng.id, p.id,
-                    )
-                    break  # found for this email, move on
+    for email in dict.fromkeys(attendee_emails):
+        matches = [(eng, p) for eng, _ in engagements for p in store.matching_prospects(eng.id, email)]
+        if len(matches) != 1:
+            continue
+        eng, p = matches[0]
+        if trigger == "BOOKING_CREATED":
+            if p.status in ("unsubscribed", "booked"):
+                continue
+            meeting = ops.book_meeting(
+                engagement_id=eng.id, prospect_id=p.id, scheduled_for=scheduled_for,
+                notes=f"Cal.com booking: {title} (uid={booking_uid})",
+            )
+        else:
+            meeting = store.apply_calcom_change(
+                engagement_id=eng.id, prospect_id=p.id, uid=booking_uid,
+                scheduled_for=scheduled_for, cancel=trigger == "BOOKING_CANCELLED",
+            )
+        if meeting:
+            booked.append({"engagement_id": eng.id, "prospect_id": p.id, "meeting_id": meeting.id})
 
     if not booked:
         # No matching prospect — log and ack (don't 404, to avoid Cal.com retry storms)
@@ -196,6 +174,8 @@ async def calcom_booking_webhook(
             "message": "No matching active prospect found — meeting not recorded",
         })
 
+    if trigger == "BOOKING_CANCELLED":
+        return JSONResponse({"ok": True, "matched": True, "action": "cancelled"})
     return JSONResponse({"ok": True, "matched": True, "booked": booked})
 
 
@@ -293,35 +273,3 @@ def _candidate_engagements(store, *, scope: dict[str, str], production_mode: boo
         return candidates
 
     return None
-
-
-def _handle_cancellation(
-    store,
-    ops,
-    attendee_emails: list[str],
-    booking_uid: str,
-    *,
-    scope: dict[str, str],
-    production_mode: bool,
-):
-    """Find any booked meeting for these emails and mark it cancelled."""
-    engagements = _candidate_engagements(
-        store,
-        scope=scope,
-        production_mode=production_mode,
-    )
-    if engagements is None:
-        return JSONResponse({"ok": True, "action": "cancelled", "matched": False})
-
-    for email in attendee_emails:
-        for eng, _tenant_id in engagements:
-            meetings = list(store.list_meetings(eng.id, status="booked", limit=1000))
-            for m in meetings:
-                prospect = store.get_prospect(m.prospect_id)
-                if prospect and (prospect.email or "").lower() == email:
-                    # Check note contains this booking uid.
-                    if booking_uid and booking_uid not in (m.notes or ""):
-                        continue
-                    ops.update_meeting_status(m.id, status="cancelled", notes=f"Cancelled via Cal.com webhook (uid={booking_uid})")
-                    logger.info("Cal.com cancellation applied to meeting %s", m.id)
-    return JSONResponse({"ok": True, "action": "cancelled"})

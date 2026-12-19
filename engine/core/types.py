@@ -215,6 +215,7 @@ class EventKind(str, Enum):
     AGENT_CREATED = "agent.created"
     AGENT_DECIDED = "agent.decided"
     # Job lifecycle
+    AUDIENCE_CONFIRMED = "audience.confirmed"
     JOB_CREATED = "job.created"
     JOB_STARTED = "job.started"
     JOB_AWAITING_APPROVAL = "job.awaiting_approval"
@@ -224,6 +225,7 @@ class EventKind(str, Enum):
     JOB_FAILED = "job.failed"
     JOB_RETRY_SCHEDULED = "job.retry_scheduled"
     JOB_DEAD_LETTERED = "job.dead_lettered"
+    DELIVERY_UNKNOWN = "email.delivery_unknown"
     # Adapter-emitted
     EMAIL_SENT = "email.sent"
     LINKEDIN_SENT = "linkedin.sent"
@@ -233,10 +235,12 @@ class EventKind(str, Enum):
     EMAIL_SPAM_COMPLAINT = "email.spam_complaint"
     EMAIL_REPLY_RECEIVED = "email.reply_received"
     REPLY_CLASSIFIED = "reply.classified"
+    REPLY_ACTION = "reply.action"
     REPLY_DRAFT_APPROVED = "reply.draft_approved"
     REPLY_SENT = "reply.sent"
     GMAIL_TOKEN_INVALID = "gmail.token_invalid"
     MEETING_BOOKED = "meeting.booked"
+    MEETING_RESCHEDULED = "meeting.rescheduled"
     MEETING_QUALIFIED = "meeting.qualified"
     MEETING_NO_SHOW = "meeting.no_show"
     MEETING_CANCELLED = "meeting.cancelled"

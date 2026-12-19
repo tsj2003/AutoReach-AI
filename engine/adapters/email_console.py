@@ -71,7 +71,7 @@ class ConsoleEmailAdapter:
         context.emit(
             Event(
                 id=f"ev_console_{job.id}",
-                kind=EventKind.EMAIL_SENT,
+                kind=EventKind.EMAIL_DRY_RUN,
                 engagement_id=job.engagement_id,
                 agent_id=job.agent_id,
                 job_id=job.id,
@@ -86,6 +86,8 @@ class ConsoleEmailAdapter:
         )
 
         return AdapterResultData.ok(
+            sent=False,
+            dry_run=True,
             rendered_subject=rendered_subject,
             rendered_body=rendered_body,
             sent_at_iso=sent_at,

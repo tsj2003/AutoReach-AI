@@ -12,6 +12,8 @@ connect/start falls back to GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET from env.
 
 from __future__ import annotations
 
+from engine.services.mailbox_health import effective_daily_cap
+
 import base64
 import json
 import logging
@@ -26,16 +28,15 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from cockpit.api.deps import get_current_user, get_store
+from cockpit.services.launch_checklist import mailbox_ready_for_campaign
 from engine.auth import CurrentUser
 from engine.auth.mailbox_models import Mailbox
 from engine.adapters.gmail_token_store import (
     authorized_user_info_from_credentials,
     gmail_credentials_are_sendable,
 )
-from engine.debug_agent import agent_debug
 from engine.adapters.google_scopes import (
     GOOGLE_MAILBOX_SCOPES,
-    normalize_scopes,
     relax_oauthlib_token_scope,
 )
 
@@ -263,11 +264,13 @@ def _mailbox_to_dict(m: Mailbox) -> dict:
     return {
         "id": m.id, "email_address": m.email_address, "provider": m.provider,
         "display_name": m.display_name, "status": m.status,
-        "max_emails_per_day": m.max_emails_per_day,
+        "max_emails_per_day": effective_daily_cap(m),
+        "configured_max_emails_per_day": m.max_emails_per_day,
         "emails_sent_today": m.emails_sent_today,
         "warmup_day": m.warmup_day, "reputation_score": m.reputation_score,
         "last_error": m.last_error,
         "has_refresh_token": bool(refresh),
+        "ready_for_campaign": mailbox_ready_for_campaign(m),
         "has_access_token": bool(token),
         "token_scope_count": len(creds.get("scopes") or []),
     }
@@ -283,26 +286,6 @@ def list_mailboxes(
         for m in store.list_mailboxes(current_user.tenant_id)
         if m.status != "revoked"
     ]
-    agent_debug(
-        "A",
-        "mailboxes.py:list_mailboxes",
-        "mailbox token flags",
-        {
-            "count": len(rows),
-            "flags": [
-                {
-                    "id": row["id"],
-                    "status": row["status"],
-                    "has_refresh_token": row["has_refresh_token"],
-                    "has_access_token": row["has_access_token"],
-                    "emails_sent_today": row.get("emails_sent_today"),
-                    "has_last_error": bool(row.get("last_error")),
-                    "last_error": str(row.get("last_error") or "")[:160],
-                }
-                for row in rows
-            ],
-        },
-    )
     return rows
 
 
@@ -354,18 +337,6 @@ def connect_start(
     auth_url, _ = flow.authorization_url(
         access_type="offline", prompt="consent", state=state,
     )
-    agent_debug(
-        "B",
-        "mailboxes.py:connect_start",
-        "oauth start flags",
-        {
-            "access_type": "offline",
-            "prompt": "consent",
-            "include_granted_scopes": False,
-            "state_self_contained": True,
-            "has_auth_url": bool(auth_url),
-        },
-    )
     return {"authorization_url": auth_url, "state": state}
 
 
@@ -381,16 +352,6 @@ def connect_callback(
         return _oauth_error_redirect(error)
     pending = request.session.get("mailbox_oauth_pending", {})
     ctx = _resolve_pending_ctx(request, state)
-    agent_debug(
-        "B",
-        "mailboxes.py:connect_callback",
-        "oauth callback ctx",
-        {
-            "has_session_ctx": bool(state and pending.get(state)),
-            "has_state_ctx": bool(ctx),
-            "has_code": bool(code),
-        },
-    )
     ctx_error = _pending_ctx_error(ctx, code)
     if ctx_error:
         if ctx_error == "missing_client_secret":
@@ -416,7 +377,9 @@ def connect_callback(
         flow.fetch_token(code=code)
         creds = flow.credentials
 
-        email = _discover_email(creds) or "unknown@gmail.com"
+        email = (_discover_email(creds) or "").strip().lower()
+        if not email:
+            return _oauth_error_redirect("account_email_unavailable")
         existing = _mailbox_for_email(store, ctx["tenant_id"], email)
         existing_info = dict(existing.credentials_json or {}) if existing else None
         info = authorized_user_info_from_credentials(
@@ -424,9 +387,6 @@ def connect_callback(
             fallback_client_id=client_id,
             fallback_client_secret=client_secret,
             existing=existing_info,
-        )
-        info["scopes"] = normalize_scopes(
-            list(getattr(creds, "scopes", None) or info.get("scopes") or _SCOPES)
         )
         sendable, _reason = gmail_credentials_are_sendable(info)
         if not sendable:
@@ -469,20 +429,6 @@ def connect_callback(
             )
         store.save_mailbox(mailbox)
         has_refresh = bool(str(info.get("refresh_token") or "").strip())
-        has_access = bool(str(info.get("token") or "").strip())
-        agent_debug(
-            "B",
-            "mailboxes.py:connect_callback",
-            "oauth callback stored mailbox",
-            {
-                "mailbox_id": mailbox.id,
-                "has_refresh_token": has_refresh,
-                "has_access_token": has_access,
-                "sendable": sendable,
-                "scope_count": len(info.get("scopes") or []),
-                "updated_existing": bool(existing),
-            },
-        )
     except Exception as exc:
         log.exception("mailbox OAuth callback failed")
         return _oauth_error_redirect(_mailbox_oauth_error_code(exc))

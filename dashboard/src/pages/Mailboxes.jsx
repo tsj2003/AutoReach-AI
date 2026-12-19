@@ -1,198 +1,134 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api } from "../api/client.js";
-import {
-  CornerBrackets,
-  PulseDot,
-  HeaderTag,
-  GradientPill,
-} from "../components/gojiberry/index.js";
+import { api, getTenantId } from "../api/client.js";
+import { connectGoogle } from "../api/connectGoogle.js";
+import useResource from "../api/useResource.js";
 
-const ACCESS_DENIED_TESTER_HINT =
-  "Google blocked this Gmail account because Attainly's OAuth app is still in Testing. A Google Cloud project owner must add your address as a Test user (OAuth consent screen → Test users), then retry Connect Gmail. Publishing the app for production verification is a later step — testers can connect today.";
+function callbackError(code) {
+  if (code === "access_denied") return "Google access was declined or blocked. Check your account permissions and try again.";
+  if (code === "invalid_or_expired_state") return "The connection expired. Start again in this browser.";
+  if (["missing_client_secret", "redirect_uri_mismatch"].includes(code)) return "Ask your workspace administrator to check the Google integration.";
+  return "Couldn’t confirm the Gmail connection. Try again and allow access to send mail and read replies.";
+}
 
-function oauthErrorMessage(code) {
-  if (code === "access_denied") return ACCESS_DENIED_TESTER_HINT;
-  if (code === "invalid_or_expired_state") {
-    return "Gmail connect expired. Click Connect Gmail again and complete Google consent in the same browser.";
+// The Google redirect returns to the mailbox list. Save only the campaign ID
+// for this workspace and tab. The return path is always a local route.
+function returnCampaign(params) {
+  let candidate = params.get("campaign");
+  if (!candidate && (params.has("connected") || params.has("error") || params.has("oauth_error"))) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(`review:${getTenantId()}`));
+      if (saved?.expires > Date.now()) candidate = saved.id;
+    } catch { /* Storage is optional. The campaign list remains available. */ }
   }
-  if (code === "missing_client_secret") {
-    return "Google client secret is not configured on the server. Set GOOGLE_CLIENT_SECRET, then retry Connect Gmail.";
-  }
-  if (code === "redirect_uri_mismatch") {
-    return "Google redirect URI does not match this deployment. Retry Connect Gmail from this same Attainly URL.";
-  }
-  if (code === "scope_mismatch" || code === "token_exchange_failed") {
-    return "Google token exchange failed. Retry Connect Gmail. If it keeps failing, the OAuth app may still be in Testing.";
-  }
-  return `Google OAuth failed (${code}). Try Connect Gmail again.`;
+  return candidate && /^[\w-]+$/.test(candidate) ? candidate : "";
 }
 
 export default function Mailboxes() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const [rows, setRows] = useState([]);
-  const [err, setErr] = useState("");
-  const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [connectUrl, setConnectUrl] = useState("");
+  const [params] = useSearchParams();
+  const [back] = useState(() => returnCampaign(params));
+  const mail = useResource("/api/mailboxes");
+  const [busy, setBusy] = useState("");
+  const code = params.get("error") || params.get("oauth_error");
+  const [error, setError] = useState(() => code ? callbackError(code) : "");
+  const [notice, setNotice] = useState(() => {
+    if (code || params.get("connected") !== "1") return "";
+    if (params.get("warning") === "missing_refresh_token") return "Google didn’t grant ongoing access. Reconnect Gmail and approve the requested permissions.";
+    return "Back from Google. Check the account and readiness below before starting a campaign.";
+  });
+  const rows = mail.data || [];
+  const disabled = Boolean(busy) || mail.loading;
 
-  function load() {
-    api.get("/api/mailboxes").then(setRows).catch((e) => setErr(e.message));
-  }
-
-  useEffect(() => {
-    const oauthError = searchParams.get("error") || searchParams.get("oauth_error");
-    const connected = searchParams.get("connected");
-    const warning = searchParams.get("warning");
-    const next = new URLSearchParams(searchParams);
-    if (oauthError) {
-      setErr(oauthErrorMessage(oauthError));
-      next.delete("error");
-      next.delete("oauth_error");
-    } else {
-      setErr("");
-    }
-    if (connected === "1") {
-      setNotice(
-        warning === "missing_refresh_token"
-          ? "Gmail connected, but Google did not return a refresh token. Connect Gmail once more and accept every permission."
-          : "Gmail connected. Approve one test email on your campaign."
-      );
-      next.delete("connected");
-      next.delete("warning");
-    }
-    if (oauthError || connected === "1") {
-      setSearchParams(next, { replace: true });
-    }
-    load();
-    // Read oauth_error once on mount; load() is stable for this page.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function startConnect() {
-    setBusy(true);
-    setErr("");
+  async function run(action, operation) {
+    if (disabled) return;
+    setBusy(action);
+    setNotice("");
+    setError("");
     try {
-      const res = await api.post("/api/mailboxes/connect/start", {
-        redirect_uri: `${window.location.origin}/api/mailboxes/connect/callback`,
-      });
-      const url = res.authorization_url || res.auth_url;
-      if (url) {
-        setConnectUrl(url);
-        window.location.href = url;
-      }
+      const result = await operation();
+      if (result) setNotice(result);
+      if (action !== "connect") mail.refresh();
     } catch (e) {
-      setErr(e.message);
+      setError(e.message);
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   }
 
-  async function removeMailbox(m) {
-    const label = m.email_address || "this mailbox";
-    if (!window.confirm(`Remove ${label}? It will stop sending and free the mailbox slot.`)) return;
-    setBusy(true);
-    setErr("");
-    try {
+  function connect() {
+    run("connect", async () => {
+      try {
+        const key = `review:${getTenantId()}`;
+        if (back) sessionStorage.setItem(key, JSON.stringify({ id: back, expires: Date.now() + 20 * 60000 }));
+        else sessionStorage.removeItem(key);
+      } catch { /* Connection also works without session storage. */ }
+      await connectGoogle("mailboxes");
+      return "Opening Google…";
+    });
+  }
+
+  function remove(m) {
+    if (!window.confirm(`Disconnect ${m.email_address}? This stops sending and checking replies from this mailbox.`)) return;
+    run("remove", async () => {
       await api.del(`/api/mailboxes/${m.id}`);
-      load();
-    } catch (e) {
-      setErr(e.message);
-    } finally {
-      setBusy(false);
-    }
+      return `Disconnected ${m.email_address}.`;
+    });
   }
 
-  async function pauseOrResume(id, action) {
-    setBusy(true);
-    try {
-      await api.post(`/api/mailboxes/${id}/${action}`, {});
-      load();
-    } catch (e) {
-      setErr(e.message);
-    } finally {
-      setBusy(false);
-    }
+  function change(m) {
+    const action = m.status === "paused" ? "resume" : "pause";
+    run(action, async () => {
+      const result = await api.post(`/api/mailboxes/${m.id}/${action}`, {});
+      if (!result.ok) throw new Error("Mailbox change was not confirmed. Refresh and try again.");
+      return `${m.email_address} is ${result.status}.`;
+    });
   }
 
   return (
     <div>
+      {back && <Link className="eyebrow" to={`/campaigns/${back}?setup=1`}>Back to campaign review</Link>}
       <div className="page-head">
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <PulseDot size={10} color="#D86B23" />
-            <HeaderTag variant={3} text="GMAIL · SEND + CALENDAR SCOPES" />
-          </div>
-          <h1 style={{ marginTop: 6 }}>Mailboxes</h1>
-          <p className="muted">
-            Connect Gmail here — login with Google is not enough. Do not Pause before reconnecting.
-          </p>
+          <h1>Mailboxes</h1>
+          <p className="muted">Give Attainly permission to send approved emails and read replies. Signing in with Google is a separate step.</p>
         </div>
         <div className="actions">
-          <Link className="btn" to="/operations">← Operations</Link>
-          <button className="gb-dark-btn" disabled={busy} onClick={startConnect} style={{ position: "relative" }}>
-            <CornerBrackets variant="all" size={5} color="#FA651E" offset={-1} />
-            {rows.some((m) => !m.has_refresh_token) ? "Reconnect Gmail" : "Connect Gmail"}
+          <button className="btn" onClick={mail.refresh} disabled={disabled}>{mail.loading ? "Checking…" : "Refresh"}</button>
+          <button className="btn primary" disabled={disabled} onClick={connect}>
+            {busy === "connect" ? "Connecting…" : rows.some((m) => m.status === "active" && !m.ready_for_campaign)
+              ? "Reconnect Gmail" : "Connect Gmail"}
           </button>
         </div>
       </div>
-      {err && <div className="error">{err}</div>}
-      {notice && <div className="notice">{notice}</div>}
-      {rows.some((m) => !m.has_refresh_token || m.status !== "active") && (
-        <div className="error">
-          This mailbox cannot send yet. Reconnect Gmail and leave it Active, then Approve once.
-        </div>
+      {(error || mail.error) && <p className="error" role="alert">{error || mail.error}</p>}
+      {notice && <p className="notice" role="status">{notice}</p>}
+      {mail.data?.length === 0 && (
+        <section className="card empty">
+          <h2>No mailboxes connected</h2>
+          <p>You can save a message and import contacts now. Connect a Gmail account before activating a campaign.</p>
+          <Link to={back ? `/campaigns/${back}?setup=1` : "/campaigns"}>{back ? "Review campaign" : "View campaigns"}</Link>
+        </section>
       )}
-      {connectUrl && <p className="muted small">Redirecting to Google OAuth…</p>}
-
-      <div className="card" style={{ position: "relative", padding: 0, overflow: "hidden" }}>
-        <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
-        <table className="data">
-          <thead>
-            <tr><th>Email</th><th>Provider</th><th>Status</th><th>Sent today</th><th>Send ready</th><th></th></tr>
-          </thead>
-          <tbody>
-            {rows.map((m) => (
-              <tr key={m.id}>
-                <td>{m.email_address}</td>
-                <td>{m.provider}</td>
-                <td>
-                  <GradientPill variant={m.status === "active" ? "mint" : "yellow"}>
-                    {m.status}
-                  </GradientPill>
-                </td>
-                <td>{m.emails_sent_today ?? 0} / {m.max_emails_per_day ?? "—"}</td>
-                <td>
-                  {m.has_refresh_token && m.status === "active"
-                    ? "Yes"
-                    : m.last_error || "Reconnect Gmail"}
-                </td>
-                <td>
-                  {m.status === "paused" && (
-                    <button className="btn small" disabled={busy} onClick={() => pauseOrResume(m.id, "resume")}>Resume</button>
-                  )}
-                  {m.status === "active" && (
-                    <button className="btn small" disabled={busy} onClick={() => pauseOrResume(m.id, "pause")}>Pause</button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn small"
-                    disabled={busy}
-                    onClick={() => removeMailbox(m)}
-                    title="Remove this Gmail mailbox"
-                    style={{ marginLeft: 8, color: "#B42318", borderColor: "#F0C6C0" }}
-                  >
-                    Delete
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {rows.length === 0 && (
-              <tr><td colSpan="6" className="muted">No mailboxes connected yet.</td></tr>
+      {rows.map((m) => (
+        <article className="card mailbox" key={m.id}>
+          <div className="section-head">
+            <h2>{m.email_address}</h2>
+            <span className={m.ready_for_campaign ? "check-pass" : "check-fail"}>
+              {m.ready_for_campaign ? "Ready for campaign checks" : m.status === "paused" ? "Paused" : "Reconnect required"}
+            </span>
+          </div>
+          <p>{m.provider} · {m.status} · {m.emails_sent_today ?? "—"} of {m.max_emails_per_day ?? "—"} sent today</p>
+          {!m.ready_for_campaign && m.status !== "paused" && (
+            <p className="notice">Reconnect this account and grant permission to send messages and read replies.</p>
+          )}
+          <div className="actions">
+            {["paused", "active"].includes(m.status) && (
+              <button className="btn" disabled={disabled} onClick={() => change(m)}>{m.status === "paused" ? "Resume" : "Pause"}</button>
             )}
-          </tbody>
-        </table>
-      </div>
+            <button className="btn danger" disabled={disabled} onClick={() => remove(m)}>Disconnect</button>
+          </div>
+        </article>
+      ))}
     </div>
   );
 }

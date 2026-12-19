@@ -1,66 +1,57 @@
-import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+"""A real worker runtime with an isolated SQL database and a console adapter."""
 
+import pytest
+
+from engine import Engagement, EventKind, Job, JobKind, Prospect, open_storage
 from engine.runtime.context import TenantContext
 from engine.tasks import dispatch_email_send_task
 
 
 @pytest.fixture
 def tenant_context():
-    return TenantContext(
-        tenant_id="t-send",
-        campaign_id="cmp-send",
-        variables={},
-        encrypted_secrets={},
-    )
+    return TenantContext(tenant_id="test", campaign_id="campaign", variables={}, encrypted_secrets={})
 
 
 @pytest.mark.asyncio
-@patch("engine.dispatch.provider.SMTPProvider.send_email", new_callable=AsyncMock)
-@patch("engine.open_storage")
-async def test_dispatch_task_selects_healthy_mailbox_and_sends(mock_open_storage, mock_send, tenant_context):
-    mailbox = MagicMock(
-        id="mbx-safe",
-        status="active",
-        max_emails_per_day=100,
-        emails_sent_today=0,
-    )
-    store = MagicMock()
-    store.list_mailboxes.return_value = [mailbox]
-    events = MagicMock()
-    ledger = MagicMock()
-    mock_open_storage.return_value = (store, events, ledger)
-    mock_send.return_value = True
-
+async def test_dispatch_never_accepts_raw_mail_as_approval(tenant_context):
     result = await dispatch_email_send_task(
-        payload={
-            "to": "buyer@example.com",
-            "subject": "Quick question",
-            "body": "Hello",
-        },
-        context=tenant_context,
+        payload={"to": "recipient@example.test", "body": "unsaved message"}, context=tenant_context,
     )
-
-    assert result.success is True
-    assert result.output["mailbox_id"] == "mbx-safe"
-    mock_send.assert_called_once()
-    call_kwargs = mock_send.call_args.kwargs
-    assert call_kwargs["mailbox_id"] == "mbx-safe"
-    assert call_kwargs["payload"]["tenant_id"] == "t-send"
-    assert call_kwargs["payload"]["engagement_id"] == "cmp-send"
+    assert not result.success
+    assert result.error == "A stored, approved email job is required."
 
 
 @pytest.mark.asyncio
-@patch("engine.open_storage")
-async def test_dispatch_task_fails_closed_without_healthy_mailbox(mock_open_storage, tenant_context):
-    store = MagicMock()
-    store.list_mailboxes.return_value = []
-    mock_open_storage.return_value = (store, MagicMock(), MagicMock())
+async def test_dispatch_uses_stored_revision_and_cannot_replay_preview(tmp_path, monkeypatch, tenant_context):
+    url = f"sqlite:///{tmp_path / 'worker.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("AUTOREACH_RUNTIME_SMART_DISPATCH", "0")
+    monkeypatch.delenv("AUTOREACH_GMAIL_TOKEN_PATH", raising=False)
+    store, events, _ = open_storage(url)
+    store.save_engagement(Engagement(id="campaign", customer_name="Team", offer="Notes", icp_description="Customer"),
+                          tenant_id="test")
+    store.save_prospect(Prospect(id="p", engagement_id="campaign", email="reviewed@example.test"))
+    job = Job(id="deliver", engagement_id="campaign", agent_id="a", prospect_id="p", kind=JobKind.EMAIL_SEND,
+              state="awaiting_approval", requires_approval=True,
+              payload={"subject": "Workshop", "body_text": "Here are the requested notes.",
+                       "to_email": "reviewed@example.test"})
+    store.save_job(job)
 
-    result = await dispatch_email_send_task(
-        payload={"to": "buyer@example.com", "subject": "Quick question", "body": "Hello"},
-        context=tenant_context,
-    )
+    async def run():
+        return await dispatch_email_send_task(
+            payload={"job_id": "deliver", "to_email": "ignored@example.test", "body_text": "ignored"},
+            context=tenant_context,
+        )
 
-    assert result.success is False
-    assert result.error == "no healthy mailbox available for tenant"
+    assert not (await run()).success
+    assert store.get_job(job.id).state == "awaiting_approval"
+    job.state = "approved"
+    job.payload["copilot_approved"] = True
+    store.save_job(job)
+    result = await run()
+    assert not result.success and result.output["dry_run"] and not result.output["sent"]
+    assert store.get_job(job.id).state == "succeeded"
+    assert not (await run()).success
+    preview, = events.list_recent(engagement_id="campaign", kind=EventKind.EMAIL_DRY_RUN.value)
+    assert preview.payload["to"] == "reviewed@example.test"
+    assert not list(events.list_recent(engagement_id="campaign", kind=EventKind.EMAIL_SENT.value))

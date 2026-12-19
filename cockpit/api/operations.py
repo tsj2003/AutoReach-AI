@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from cockpit.api.deps import get_current_user
 from cockpit.services.launch_checklist import PilotLaunchChecklist, LaunchChecklistResult
@@ -28,6 +28,12 @@ class PilotOnboardingRequest(BaseModel):
     linkedin_enabled: bool = False
     mcp_server_command: Optional[str] = None
     mcp_server_url: Optional[str] = None
+
+
+class ActivateRequest(BaseModel):
+    permission_confirmed: StrictBool = False
+    contact_count: int = 0
+    audience_revision: str = ""
 
 
 class CampaignPreflightRequest(BaseModel):
@@ -70,6 +76,7 @@ async def pilot_onboarding(
         "status": result.status,
         "is_safe_to_send": result.preflight.is_safe_to_send,
         "failure_reasons": result.preflight.failure_reasons,
+        "warnings": list(result.preflight.warnings),
         "tenant_context": tenant_context,
     }
 
@@ -112,8 +119,13 @@ async def campaign_deliverability_preflight(
         "domain": normalized_domain,
         "is_safe_to_send": result.is_safe_to_send,
         "failure_reasons": list(result.failure_reasons),
+        "warnings": list(result.warnings),
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
+    # A DNS query can outlive a pause or an edit. Patch the current campaign.
+    engagement = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
+    if not engagement:
+        raise HTTPException(404, "Campaign not found")
     metadata = dict(getattr(engagement, "metadata", {}) or {})
     metadata["deliverability_preflight"] = preflight_payload
     store.save_engagement(
@@ -137,7 +149,7 @@ def mission_control(
     store = request.app.state.store
     pnl = request.app.state.pnl
     tenant_id = current_user.tenant_id
-    engagements = list(store.list_engagements(tenant_id=tenant_id))
+    engagements = [eng for eng in store.list_engagements(tenant_id=tenant_id) if eng.status != "cancelled"]
     checklist = PilotLaunchChecklist(store=store)
 
     pending_approval_count = 0
@@ -146,14 +158,9 @@ def mission_control(
     blocked_launches: list[dict[str, Any]] = []
 
     for engagement in engagements:
-        pending_approval_count += len(
-            list(store.list_jobs_by_state("awaiting_approval", engagement_id=engagement.id))
-        )
-        booked_meeting_count += sum(
-            1
-            for meeting in store.list_meetings(engagement.id, limit=1000)
-            if meeting.status in ("booked", "qualified")
-        )
+        pending_approval_count += store.count_jobs(engagement.id, "awaiting_approval")
+        counts = store.meeting_counts(engagement.id)
+        booked_meeting_count += counts.get("booked", 0) + counts.get("qualified", 0)
         report = pnl.report_for(engagement.id)
         if getattr(report, "over_budget", False):
             budget_risk_count += 1
@@ -273,13 +280,16 @@ def campaign_proof_package(
 def activate_campaign(
     campaign_id: str,
     request: Request,
+    body: Optional[ActivateRequest] = None,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     _require_operator(current_user)
     checklist = PilotLaunchChecklist(store=request.app.state.store)
+    body = body or ActivateRequest()
     result = checklist.activate_if_ready(
-        tenant_id=current_user.tenant_id,
-        campaign_id=campaign_id,
+        tenant_id=current_user.tenant_id, campaign_id=campaign_id, operator_id=current_user.user_id,
+        permission_confirmed=body.permission_confirmed, contact_count=body.contact_count,
+        audience_revision=body.audience_revision,
     )
     if not result.is_launch_ready:
         raise HTTPException(status_code=409, detail=_launch_result_to_dict(result))
@@ -291,6 +301,7 @@ def _launch_result_to_dict(result: LaunchChecklistResult) -> dict[str, Any]:
         "tenant_id": result.tenant_id,
         "campaign_id": result.campaign_id,
         "is_launch_ready": result.is_launch_ready,
+        "audience_revision": result.audience_revision,
         "items": [
             {
                 "key": item.key,

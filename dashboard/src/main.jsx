@@ -5,6 +5,7 @@ import App from "./App.jsx";
 import { AuthProvider } from "./contexts/AuthContext.jsx";
 import "./styles/index.css";
 import "./styles/gojiberry.css";
+import "./styles/workspace.css";
 
 ReactDOM.createRoot(document.getElementById("root")).render(
   <React.StrictMode>

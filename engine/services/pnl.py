@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from engine.core.protocols import CostLedger, Store
-from engine.core.types import CostEntry, Engagement
+from engine.core.types import Engagement
 
 
 @dataclass(frozen=True)
@@ -74,26 +74,24 @@ class PnLService:
         if eng is None:
             return None
 
-        meetings = list(self._store.list_meetings(engagement_id, limit=10_000))
-        booked = sum(1 for m in meetings if m.status == "booked")
-        qualified = sum(1 for m in meetings if m.status == "qualified")
-        no_show = sum(1 for m in meetings if m.status == "no_show")
-        cancelled = sum(1 for m in meetings if m.status == "cancelled")
+        counts = self._store.meeting_counts(engagement_id)
+        booked = counts.get("booked", 0)
+        qualified = counts.get("qualified", 0)
+        no_show = counts.get("no_show", 0)
+        cancelled = counts.get("cancelled", 0)
 
         price = eng.price_per_outcome_cents or 0
         revenue = qualified * price
 
-        cost_entries = list(self._ledger.list_recent(engagement_id, limit=10_000))
-        cost_by_category = self._cost_by_category(cost_entries)
+        cost_by_category = self._ledger.cost_by_category(engagement_id)
         cost = sum(cost_by_category.values())
-        if not cost_entries:
-            cost = self._ledger.total_spent_cents(engagement_id)
         margin = revenue - cost
         margin_pct = (margin / revenue) if revenue > 0 else 0.0
         budget_remaining = self._ledger.remaining_budget_cents(engagement_id)
         budget = eng.monthly_budget_cents
-        budget_spent_pct = (cost / budget) if budget and budget > 0 else None
-        over_budget = bool(budget is not None and cost > budget)
+        monthly_spend = self._ledger.monthly_spent_cents(engagement_id)
+        budget_spent_pct = (monthly_spend / budget) if budget and budget > 0 else None
+        over_budget = bool(budget is not None and monthly_spend > budget)
         cost_per_qualified = (cost // qualified) if qualified > 0 else None
         profit_per_qualified = ((revenue - cost) // qualified) if qualified > 0 else None
 
@@ -124,10 +122,3 @@ class PnLService:
             r = self.report_for(eng.id)
             if r is not None:
                 yield r
-
-    @staticmethod
-    def _cost_by_category(entries: Iterable[CostEntry]) -> dict[str, int]:
-        totals: dict[str, int] = {}
-        for entry in entries:
-            totals[entry.category] = totals.get(entry.category, 0) + entry.amount_cents
-        return totals

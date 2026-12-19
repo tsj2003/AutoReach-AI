@@ -268,10 +268,10 @@ def create_app(*, db_url: str | None = None) -> FastAPI:
         agent_runners={OutboundAgentV1.runner_kind: runner},
         # Multi-tenant web app: refuse accidental unscoped all-tenant sweeps.
         require_tenant_scope=True,
+        require_email_approval=True,
     )
 
-    # Reply detector — only wired when we have real Gmail credentials AND a
-    # Gemini key. Without either, the cockpit still works in console-only mode.
+    # Connected Gmail can run deterministic reply triage without a model key.
     reply_detector = _build_reply_detector(
         info=email_adapter_info, store=store, events=events,
         ledger=ledger, ops=ops,

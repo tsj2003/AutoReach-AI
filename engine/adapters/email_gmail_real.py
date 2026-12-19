@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import secrets
 import mimetypes
 import os
 import re
@@ -293,7 +294,7 @@ class RealGmailSendAdapter:
         except TokenInvalid as exc:
             context.emit(
                 Event(
-                    id=f"ev_token_invalid_{job.id}",
+                    id=f"ev_token_invalid_{job.id}_{secrets.token_hex(6)}",
                     kind=EventKind.GMAIL_TOKEN_INVALID,
                     engagement_id=job.engagement_id,
                     agent_id=job.agent_id,
@@ -313,7 +314,7 @@ class RealGmailSendAdapter:
             preview = body_text[:240] + ("…" if len(body_text) > 240 else "")
             context.emit(
                 Event(
-                    id=f"ev_dryrun_{job.id}",
+                    id=f"ev_dryrun_{job.id}_{secrets.token_hex(6)}",
                     kind=EventKind.EMAIL_DRY_RUN,
                     engagement_id=job.engagement_id,
                     agent_id=job.agent_id,
@@ -352,6 +353,14 @@ class RealGmailSendAdapter:
                 retryable=True,
             )
 
+        # Reserve immediately before the external write. All three Gmail paths
+        # (web, worker, approved replies) share the same database policy.
+        mailbox_id = getattr(self._tokens, "mailbox_id", None)
+        decision = context.reserve_delivery(job, mailbox_id)
+        if not decision.allowed:
+            return AdapterResultData.fail(decision.reason, retryable=False, policy_blocked=True,
+                                          retry_after_seconds=decision.retry_after_seconds)
+
         # 6. Send.
         body: dict[str, object] = {"raw": raw}
         thread_id = p.get("thread_id")
@@ -368,11 +377,16 @@ class RealGmailSendAdapter:
         except Exception as exc:
             kind, retryable, retry_after = _classify_send_error(exc)
 
+            if kind == "transient" and _extract_status_code(exc) is None:
+                context.finish_delivery(job.id, outcome="unknown")
+                return AdapterResultData.fail("Gmail acceptance unknown. Check Sent before taking further action.",
+                                              delivery_unknown=True)
+            context.finish_delivery(job.id, outcome="failed")
             if kind == "token_invalid":
                 self._tokens.mark_invalid(repr(exc)[:500])
                 context.emit(
                     Event(
-                        id=f"ev_token_invalid_{job.id}",
+                        id=f"ev_token_invalid_{job.id}_{secrets.token_hex(6)}",
                         kind=EventKind.GMAIL_TOKEN_INVALID,
                         engagement_id=job.engagement_id,
                         agent_id=job.agent_id,
@@ -388,7 +402,7 @@ class RealGmailSendAdapter:
                 job.not_before = datetime.now(timezone.utc) + timedelta(seconds=delay_secs)
                 context.emit(
                     Event(
-                        id=f"ev_rate_limited_{job.id}",
+                        id=f"ev_rate_limited_{job.id}_{secrets.token_hex(6)}",
                         kind=EventKind.EMAIL_RATE_LIMITED,
                         engagement_id=job.engagement_id,
                         agent_id=job.agent_id,
@@ -416,8 +430,13 @@ class RealGmailSendAdapter:
         sent_at = datetime.now(timezone.utc).isoformat()
         message_id = response.get("id") if isinstance(response, dict) else None
         gmail_thread_id = response.get("threadId") if isinstance(response, dict) else None
-        mailbox_id = getattr(self._tokens, "mailbox_id", None)
-
+        if not isinstance(message_id, str) or not message_id.strip():
+            context.finish_delivery(job.id, outcome="unknown")
+            return AdapterResultData.fail("Gmail returned no message ID. Check Sent before taking further action.",
+                                          delivery_unknown=True)
+        # Save the admission before optional accounting so a late local error
+        # can never permit another external request for the same job.
+        context.finish_delivery(job.id, outcome="accepted")
         context.emit(
             Event(
                 id=f"ev_gmail_{job.id}",
@@ -444,7 +463,7 @@ class RealGmailSendAdapter:
                 job_id=job.id,
                 category="email_send",
                 amount_cents=self._send_cost_cents,
-                metadata={"channel": "gmail"},
+                metadata={"channel": "gmail", "cost_basis": "internal_allocation"},
             )
         )
 

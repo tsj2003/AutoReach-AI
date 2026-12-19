@@ -128,7 +128,7 @@ def test_launch_enqueues_source_agent_and_writes_prospects(tmp_path, monkeypatch
     assert {r["full_name"] for r in rows} == {"Priya Rao", "Jonah Kim"}
 
 
-def test_copilot_approve_sends_email_immediately_despite_low_score(tmp_path, monkeypatch):
+def test_copilot_approval_in_console_previews_without_marking_sent(tmp_path, monkeypatch):
     people = [
         DiscoveredBuyer(
             first_name="Priya",
@@ -202,7 +202,8 @@ def test_copilot_approve_sends_email_immediately_despite_low_score(tmp_path, mon
     assert approve.status_code == 200, approve.text
     payload = approve.json()
     assert payload["ok"] is True
-    assert payload["sent"] is True
+    assert payload["sent"] is False
+    assert payload["dry_run"] is True
     assert payload["channel"] == "email"
     job = store.get_job(job_id)
     assert job.state == JobState.SUCCEEDED.value

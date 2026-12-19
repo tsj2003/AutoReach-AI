@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1/chat/completions"
-DEFAULT_AZURE_ENDPOINT = "https://tarandeepjuneja11-9093-resource.openai.azure.com"
+DEFAULT_AZURE_ENDPOINT = ""
 DEFAULT_AZURE_DEPLOYMENT = "gpt-4o-mini"
 DEFAULT_AZURE_API_VERSION = "2024-10-21"
 

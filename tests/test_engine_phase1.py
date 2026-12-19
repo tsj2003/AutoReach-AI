@@ -232,7 +232,8 @@ def test_emits_full_event_lifecycle(runtime_and_outbox):
     assert "job.created" in kinds
     assert "job.started" in kinds
     assert "job.succeeded" in kinds
-    assert "email.sent" in kinds
+    assert "email.dry_run" in kinds
+    assert "email.sent" not in kinds
 
 
 # ─────────────────────────────────────────────────────────────────────────────

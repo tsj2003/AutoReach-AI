@@ -8,7 +8,7 @@ POST /api/meetings/{id}/status
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -68,9 +68,22 @@ def create_meeting(
 ):
     if not store.get_engagement(body.campaign_id, tenant_id=current_user.tenant_id):
         raise HTTPException(404, "Campaign not found")
+    prospect = store.get_prospect(body.prospect_id)
+    if not prospect or prospect.engagement_id != body.campaign_id:
+        raise HTTPException(404, "Contact not found in this campaign.")
+    if body.reply_id:
+        reply = store.get_reply(body.reply_id)
+        if not reply or reply.engagement_id != body.campaign_id or reply.prospect_id != body.prospect_id:
+            raise HTTPException(422, "Select a reply from this contact in this campaign.")
+        if reply.status == "discarded" or reply.classification in {
+            "do_not_contact", "unsubscribe", "auto", "out_of_office", "not_interested",
+        }:
+            raise HTTPException(409, "This reply cannot confirm a meeting.")
+    if prospect.status in {"unsubscribed", "dead", "bounced"}:
+        raise HTTPException(409, "This contact is not eligible for a booking.")
     scheduled = body.scheduled_for
     if scheduled.tzinfo is None:
-        scheduled = scheduled.replace(tzinfo=timezone.utc)
+        raise HTTPException(422, "Include a time zone offset or UTC Z for the agreed time.")
     m = ops.book_meeting(
         engagement_id=body.campaign_id,
         prospect_id=body.prospect_id,
@@ -78,7 +91,9 @@ def create_meeting(
         reply_id=body.reply_id,
         notes=body.notes,
     )
-    return _meeting_to_dict(m)
+    if m.status in {"cancelled", "no_show"}:
+        raise HTTPException(409, "This time matches a cancelled or missed meeting. Review the original record.")
+    return _meeting_to_dict(m, prospect)
 
 
 @router.post("/{meeting_id}/status")

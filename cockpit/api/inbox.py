@@ -94,6 +94,54 @@ def list_inbox(
     return [_reply_to_dict(r, store.get_prospect(r.prospect_id)) for r in replies]
 
 
+def _send_pending(reply_id, body_text, current_user, store, ops, events, ledger):
+    from engine.services.reply_sender import ReplySender, reply_send_job_id
+
+    reply = store.get_reply(reply_id)
+    if not reply or not store.get_engagement(reply.engagement_id, tenant_id=current_user.tenant_id):
+        raise HTTPException(404, "Reply not found")
+    if reply.status == "sent":
+        return {"ok": True, "sent": True, "already_sent": True}
+
+    if reply.status not in {"pending", "approved"}:
+        raise HTTPException(409, "This reply is no longer pending.")
+    body = (reply.suggested_reply if body_text is None else body_text).strip()
+    if not body:
+        raise HTTPException(400, "Write a reply before sending.")
+    sent = ReplySender(store=store, events=events, ledger=ledger).send(
+        reply, body, tenant_id=current_user.tenant_id,
+    )
+    job = store.get_job(reply_send_job_id(reply_id))
+    if not sent:
+        latest = store.get_reply(reply_id)
+        if not latest or latest.status not in {"pending", "approved"}:
+            raise HTTPException(409, "This reply was already handled. Refresh to see the outcome.")
+        if not job:
+            raise HTTPException(409, "Reply unavailable. Check the recipient, original thread and sending mailbox.")
+        if job.state == "running":
+            raise HTTPException(409, "This reply is already being sent. Refresh to see the outcome.")
+        if job.result.get("delivery_unknown"):
+            raise HTTPException(409, "Delivery outcome unknown. Check Sent before taking any further action.")
+        if job.result.get("policy_blocked"):
+            raise HTTPException(409, job.last_error or "Sending is paused.")
+        if job.result.get("dry_run"):
+            raise HTTPException(409, "Preview mode. No email was sent.")
+        raise HTTPException(502, "Mailbox did not confirm acceptance. Check the connection and try again.")
+
+    # A concurrent request may have won with different text. Record only the
+    # accepted body, never a losing request's edits.
+    if (not job or job.state != "succeeded" or job.result.get("sent") is not True
+            or job.result.get("dry_run") or not job.payload.get("body_text")):
+        raise HTTPException(409, "Could not confirm the accepted reply. Check the sending mailbox.")
+    accepted = job.payload["body_text"]
+    if not ops.mark_reply_sent(reply_id, body=accepted):
+        latest = store.get_reply(reply_id)
+        if latest and latest.status == "sent":
+            return {"ok": True, "sent": True, "already_sent": True}
+        raise HTTPException(409, "Provider accepted this reply. Check Sent before taking any further action.")
+    return {"ok": True, "sent": True, "via_mailbox": True, "parts": _split_into_bubbles(accepted)}
+
+
 @router.post("/{reply_id}/approve")
 def approve_reply(
     reply_id: str,
@@ -103,27 +151,7 @@ def approve_reply(
     events=Depends(get_events),
     ledger=Depends(get_ledger),
 ):
-    reply = store.get_reply(reply_id)
-    if not reply:
-        raise HTTPException(404, "Reply not found")
-    if not store.get_engagement(reply.engagement_id, tenant_id=current_user.tenant_id):
-        raise HTTPException(403, "Access denied")
-    if reply.status == "sent":
-        return {"ok": True, "sent": True, "already_sent": True}
-
-    body = (reply.suggested_reply or "").strip()
-    if not body:
-        raise HTTPException(400, "No suggested reply to send")
-
-    from engine.services.reply_sender import ReplySender
-
-    sender = ReplySender(store=store, events=events, ledger=ledger)
-    if not sender.send(reply, body, tenant_id=current_user.tenant_id):
-        raise HTTPException(502, "Failed to send reply via mailbox — check mailbox connection")
-
-    if not ops.mark_reply_sent(reply_id):
-        raise HTTPException(400, "Cannot mark this reply as sent")
-    return {"ok": True, "sent": True}
+    return _send_pending(reply_id, None, current_user, store, ops, events, ledger)
 
 
 @router.post("/{reply_id}/send")
@@ -136,35 +164,8 @@ def send_custom_reply(
     events=Depends(get_events),
     ledger=Depends(get_ledger),
 ):
-    """1-click send or approve an Unibox 2.0 reply (supports edited body_text and multi-bubble parts)."""
-    reply = store.get_reply(reply_id)
-    if not reply:
-        raise HTTPException(404, "Reply not found")
-    if not store.get_engagement(reply.engagement_id, tenant_id=current_user.tenant_id):
-        raise HTTPException(403, "Access denied")
-    if reply.status == "sent":
-        return {"ok": True, "sent": True, "already_sent": True}
-
-    body_text = ((payload.body_text if payload else None) or reply.suggested_reply or "").strip()
-    if not body_text:
-        raise HTTPException(400, "No reply body provided")
-
-    if payload and payload.body_text:
-        ops.update_reply_draft(reply_id, suggested_reply=body_text)
-
-    from engine.services.reply_sender import ReplySender
-
-    sender = ReplySender(store=store, events=events, ledger=ledger)
-    if not sender.send(reply, body_text, tenant_id=current_user.tenant_id):
-        raise HTTPException(502, "Failed to send reply via mailbox — check mailbox connection")
-    if not ops.mark_reply_sent(reply_id):
-        raise HTTPException(400, "Cannot mark this reply as sent")
-    return {
-        "ok": True,
-        "sent": True,
-        "via_mailbox": True,
-        "parts": _split_into_bubbles(body_text),
-    }
+    return _send_pending(reply_id, payload.body_text if payload else None, current_user,
+                         store, ops, events, ledger)
 
 
 @router.post("/{reply_id}/discard")
@@ -179,7 +180,8 @@ def discard_reply(
         raise HTTPException(404, "Reply not found")
     if not store.get_engagement(reply.engagement_id, tenant_id=current_user.tenant_id):
         raise HTTPException(403, "Access denied")
-    ops.discard_reply(reply_id)
+    if not ops.discard_reply(reply_id):
+        raise HTTPException(409, "Reply is no longer pending.")
     return {"ok": True}
 
 
@@ -209,139 +211,38 @@ def book_meeting_from_reply(
     Persists meeting_booked_at / gcal_event_id / meet_link on prospect.raw and
     creates an engine Meeting row.
     """
-    from datetime import datetime, timedelta, timezone
-
-    from engine.core.types import Prospect
-    from engine.services.google_calendar import (
-        CalendarApiError,
-        CalendarNotConnected,
-        GoogleCalendarService,
-    )
+    from cockpit.api.calendar import BookRequest, submit_booking
 
     body = body or BookMeetingRequest()
     reply = store.get_reply(reply_id)
     if not reply:
         raise HTTPException(404, "Reply not found")
-    eng = store.get_engagement(reply.engagement_id, tenant_id=current_user.tenant_id)
-    if not eng:
+    if not store.get_engagement(reply.engagement_id, tenant_id=current_user.tenant_id):
         raise HTTPException(403, "Access denied")
-
-    cls = (reply.classification or "").lower()
-    if cls in ("unsubscribe", "do_not_contact", "not_interested", "auto"):
-        raise HTTPException(400, f"Cannot book meeting for classification '{cls}'")
-
     prospect = store.get_prospect(reply.prospect_id)
     if not prospect or not prospect.email:
         raise HTTPException(400, "Prospect email required to send Calendar invite")
 
-    raw = dict(prospect.raw or {})
-    if raw.get("gcal_event_id"):
-        return {
-            "ok": True,
-            "already_booked": True,
-            "gcal_event_id": raw.get("gcal_event_id"),
-            "meet_link": raw.get("meet_link"),
-            "gcal_html_link": raw.get("gcal_html_link"),
-            "meeting_booked_at": raw.get("meeting_booked_at"),
-        }
-
-    svc = GoogleCalendarService(
-        store=store,
-        tenant_id=current_user.tenant_id,
-        mailbox_id=body.mailbox_id,
-    )
-    tz = body.timezone or "America/New_York"
-    start_iso = body.start_iso
-    end_iso = body.end_iso
-    try:
-        if not start_iso:
-            slots = svc.list_free_slots(
-                days=7, slot_minutes=30, max_slots=1, timezone_name=tz
-            )
-            if not slots:
-                raise HTTPException(409, "No open Calendar slots in the next 7 working days")
-            start_iso = slots[0].start.isoformat()
-            end_iso = slots[0].end.isoformat()
-        elif not end_iso:
-            start_dt = datetime.fromisoformat(
-                start_iso.replace("Z", "+00:00") if start_iso.endswith("Z") else start_iso
-            )
-            end_iso = (start_dt + timedelta(minutes=30)).isoformat()
-
-        booked = svc.book_event(
+    result = submit_booking(
+        BookRequest(
+            **body.model_dump(),
             prospect_email=prospect.email,
-            prospect_name=prospect.full_name or "",
-            start_iso=start_iso,
-            end_iso=end_iso,
-            title=body.title or f"Attainly intro — {prospect.full_name or prospect.email}",
-            description=body.description or (
-                f"Booked from Attainly Unibox reply ({reply.classification})."
-            ),
-            timezone_name=tz,
-            create_meet=body.create_meet,
-        )
-    except HTTPException:
-        raise
-    except CalendarNotConnected as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except CalendarApiError as exc:
-        raise HTTPException(502, str(exc)) from exc
-
-    start_dt = datetime.fromisoformat(
-        booked.start_iso.replace("Z", "+00:00")
-        if booked.start_iso.endswith("Z")
-        else booked.start_iso
+            prospect_name=prospect.full_name,
+            campaign_id=reply.engagement_id,
+            prospect_id=reply.prospect_id,
+            reply_id=reply.id,
+        ),
+        tenant_id=current_user.tenant_id,
+        store=store,
+        ops=ops,
     )
-    notes = (
-        f"gcal_event_id={booked.event_id}; meet_link={booked.meet_link}; "
-        f"html_link={booked.html_link}"
-    )
-    meeting = ops.book_meeting(
-        engagement_id=reply.engagement_id,
-        prospect_id=reply.prospect_id,
-        scheduled_for=start_dt,
-        reply_id=reply.id,
-        notes=notes,
-    )
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    raw["meeting_booked_at"] = now_iso
-    raw["gcal_event_id"] = booked.event_id
-    raw["meet_link"] = booked.meet_link
-    raw["gcal_html_link"] = booked.html_link
-    store.save_prospect(
-        Prospect(
-            id=prospect.id,
-            engagement_id=prospect.engagement_id,
-            email=prospect.email,
-            full_name=prospect.full_name,
-            company=prospect.company,
-            title=prospect.title,
-            raw=raw,
-            research=prospect.research,
-            status="booked",
-            created_at=prospect.created_at,
-        )
-    )
-
-    confirm = (
-        f"You're all set — I booked us for a quick intro. "
-        f"Calendar invite is on its way"
-        + (f" (Meet: {booked.meet_link})" if booked.meet_link else "")
-        + "."
-    )
-    ops.update_reply_draft(reply_id, suggested_reply=confirm)
-
-    payload = booked.to_dict()
-    return {
-        "ok": True,
-        "meeting_id": meeting.id,
-        "meeting_booked_at": now_iso,
-        "suggested_reply": confirm,
-        "gcal_event_id": payload.get("event_id"),
-        "gcal_html_link": payload.get("html_link"),
-        **payload,
-    }
+    if not result.get("already_booked") and reply.status in {"pending", "approved"}:
+        confirmation = f"I scheduled our intro for {result['start_iso']}."
+        if result.get("meet_link"):
+            confirmation += f" Here is the meeting link: {result['meet_link']}"
+        if ops.update_reply_draft(reply_id, suggested_reply=confirmation):
+            result["suggested_reply"] = confirmation
+    return result
 
 
 @router.post("/{reply_id}/regenerate-draft")
@@ -349,6 +250,7 @@ def regenerate_draft(
     reply_id: str,
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
+    ledger=Depends(get_ledger),
     ops=Depends(get_ops),
 ):
     """Re-run Gemini classification + draft on an existing reply."""
@@ -359,33 +261,30 @@ def regenerate_draft(
     if not eng:
         raise HTTPException(403, "Access denied")
 
-    from engine.llm.classifier import classify_and_draft
-    from engine.llm import GeminiClient
-    from engine.services.google_calendar import (
-        CalendarNotConnected,
-        GoogleCalendarService,
-        format_slots_for_reply,
-    )
+    from engine.llm import build_llm_client, classify_and_draft
+    from engine.llm.metering import metered_draft
+    from engine.services.reply_detector import _proposed_calendar_slots
+    from engine.signals.feature_flags import is_reply_ai_enabled
 
-    proposed_slots = ""
-    booking_url = eng.booking_url or ""
-    try:
-        cal = GoogleCalendarService(store=store, tenant_id=current_user.tenant_id)
-        slots = cal.list_free_slots(days=7, slot_minutes=30, max_slots=3)
-        proposed_slots = format_slots_for_reply(slots)
-    except (CalendarNotConnected, Exception):
-        proposed_slots = ""
-
-    result = classify_and_draft(
-        snippet=reply.snippet,
-        booking_url=booking_url,
-        proposed_slots=proposed_slots,
-        client=GeminiClient(),
+    if reply.status not in {"pending", "approved"} or reply.classification in {
+        "unsubscribe", "do_not_contact", "auto", "out_of_office", "not_interested",
+    }:
+        raise HTTPException(409, "This reply is not eligible for a draft.")
+    client = build_llm_client()
+    if not is_reply_ai_enabled() or not client.has_api_key:
+        raise HTTPException(409, "AI drafting is unavailable. Write a reply manually.")
+    result = metered_draft(
+        lambda: classify_and_draft(
+            snippet=reply.snippet, booking_url=eng.booking_url or "",
+            proposed_slots=_proposed_calendar_slots(store, eng.id), client=client,
+        ),
+        ledger=ledger, engagement_id=eng.id, purpose="reply_regenerate",
     )
-    updated = ops.update_reply_draft(reply_id, suggested_reply=result.suggested_reply)
-    return {
-        "ok": True,
-        "classification": result.classification,
-        "suggested_reply": result.suggested_reply,
-        "fallback_used": result.fallback_used,
-    }
+    if result is None:
+        raise HTTPException(409, "No campaign drafting budget remains.")
+    if result.fallback_used or not result.suggested_reply:
+        raise HTTPException(502, "AI did not produce a new draft. Your draft is unchanged.")
+    if not ops.update_reply_draft(reply_id, suggested_reply=result.suggested_reply):
+        raise HTTPException(409, "This reply has already been handled.")
+    return {"ok": True, "classification": result.classification,
+            "suggested_reply": result.suggested_reply, "fallback_used": False}

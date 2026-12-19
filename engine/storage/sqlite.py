@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import json as _json
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Iterator, Optional
 
 from sqlalchemy import (
     JSON,
     Boolean,
+    BigInteger,
+    case,
     Column,
     DateTime,
     Engine,
+    Index,
     Integer,
     MetaData,
     String,
@@ -24,11 +27,17 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    func,
+    literal,
+    or_,
     select,
 )
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from engine.auth.models import Tenant, User
+from engine.policies.plan_limits import CampaignLimitExceeded, effective_plan, get_plan_limits
 from engine.core.types import (
     Account,
     Agent,
@@ -114,6 +123,12 @@ prospects_table = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
 
+# Both filtered and unfiltered pages must seek into the campaign in primary-key order.
+_cursor_indexes = (
+    Index("ix_prospects_campaign_cursor", prospects_table.c.engagement_id, prospects_table.c.id),
+    Index("ix_prospects_campaign_status_cursor", prospects_table.c.engagement_id,
+          prospects_table.c.status, prospects_table.c.id),
+)
 
 accounts_table = Table(
     "accounts",
@@ -237,6 +252,103 @@ mailboxes_table = Table(
 )
 
 
+# Provider I/O happens outside the transaction. Outstanding and ambiguous
+# requests consume capacity until reconciled. A unique job may never send twice.
+delivery_reservations = Table(
+    "delivery_reservations", metadata,
+    Column("job_id", String, primary_key=True),
+    Column("engagement_id", String, nullable=False, index=True),
+    Column("mailbox_id", String, index=True),
+    Column("outcome", String, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, index=True),
+)
+
+
+# Keep explicit opt-outs independent of mutable campaign rows and future imports.
+suppressions_table = Table(
+    "address_suppressions", metadata,
+    Column("scope", String, primary_key=True),
+    Column("address", String, primary_key=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+
+storage_revisions = Table(
+    "storage_revisions", metadata,
+    Column("name", String, primary_key=True),
+    Column("applied_at", DateTime(timezone=True), nullable=False),
+)
+
+
+def suppression_scope(engagement_id: str, tenant_id: Optional[str]) -> str:
+    return "workspace:" + tenant_id if tenant_id else "campaign:" + engagement_id
+
+
+# The operator's attestation refers to the addresses reviewed at activation.
+# It is not evidence that the recipient themselves granted permission.
+audience_confirmations = Table(
+    "audience_confirmations", metadata,
+    Column("engagement_id", String, nullable=False, index=True),
+    Column("prospect_id", String, primary_key=True),
+    Column("email", String, nullable=False),
+    Column("event_id", String, nullable=False),
+    Column("confirmed_at", DateTime(timezone=True), nullable=False),
+)
+
+
+cost_holds_table = Table(
+    "campaign_cost_holds", metadata,
+    Column("key", String, primary_key=True),
+    Column("engagement_id", String, nullable=False, index=True),
+    Column("estimated_micro_usd", BigInteger, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+
+def _entry_micro_usd():
+    """Use token or provider detail when present. Older entries only stored integer cents."""
+    costs = cost_entries_table.c
+    raw = costs.metadata_json["cost_micro_usd"].as_string().cast(String)
+    # Historical rows may have incomplete metadata. PostgreSQL rejects a direct
+    # cast of arbitrary strings, SQLite silently converts many of them to zero.
+    precise = case((raw.regexp_match(r"^[0-9]{1,18}$"), raw.cast(BigInteger)))
+    return func.coalesce(func.nullif(precise, 0), costs.amount_cents.cast(BigInteger) * 10_000)
+
+
+def _cents(total_micro_usd: int) -> int:
+    return (int(total_micro_usd) + 9999) // 10_000
+
+
+booking_claims_table = Table(
+    "booking_claims", metadata,
+    Column("prospect_id", String, primary_key=True),
+    Column("reply_id", String, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+# Mailbox receipt identity is independent of a user-facing reply. A DSN or an
+# automatic acknowledgement must also be processed only once.
+mail_receipts_table = Table(
+    "mail_receipts", metadata,
+    Column("id", String, primary_key=True),
+    Column("engagement_id", String, nullable=False, index=True),
+    Column("mailbox_id", String),
+    Column("thread_id", String, nullable=False),
+    Column("rfc_message_id", String),
+    Column("subject", Text),
+    Column("reply_id", String, index=True),
+    Column("outcome", String, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+reply_poll_schedule = Table(
+    "reply_poll_schedule", metadata,
+    Column("mailbox_id", String, primary_key=True),
+    Column("campaign_id", String, nullable=False),
+    Column("next_due", DateTime(timezone=True), nullable=False),
+)
+
+
 replies_table = Table(
     "replies",
     metadata,
@@ -251,6 +363,9 @@ replies_table = Table(
     Column("received_at", DateTime(timezone=True), nullable=False),
     Column("external_message_id", String, nullable=True, index=True),
 )
+
+# Avoid rereading every reply in a campaign for each historical contact on upgrade.
+_reply_lookup_index = Index("ix_replies_campaign_prospect", replies_table.c.engagement_id, replies_table.c.prospect_id)
 
 
 meetings_table = Table(
@@ -648,6 +763,13 @@ def _migrate_add_columns(engine: Engine) -> None:
                 "ALTER TABLE tenants ADD COLUMN trial_ends_at TIMESTAMP"
             )
 
+    # create_all skips indexes on an existing table. Avoid DDL on normal worker startups.
+    from sqlalchemy.schema import CreateIndex
+    for index in (*_cursor_indexes, _reply_lookup_index):
+        if not inspector.has_index(index.table.name, index.name):
+            with engine.begin() as conn:
+                conn.execute(CreateIndex(index, if_not_exists=True))
+
     # Signal intelligence additive migrations
     try:
         connector_cols = {c["name"] for c in inspector.get_columns("signal_connector_state")}
@@ -658,6 +780,58 @@ def _migrate_add_columns(engine: Engine) -> None:
                 )
     except Exception:
         pass
+
+
+def _recover_historical_opt_outs(engine: Engine) -> None:
+    """Populate the durable workspace list once, including stops mislabelled without a model.
+
+    Store the time we discovered the suppression. Leave the original reply, label
+    and timeline intact. The revision and every write commit or roll back together.
+    """
+    revision = "workspace-opt-outs-v1"
+    p, r, e, s = prospects_table.c, replies_table.c, engagements_table.c, suppressions_table.c
+    now = datetime.now(timezone.utc)
+    with engine.begin() as c:
+        if c.scalar(select(storage_revisions.c.name).where(storage_revisions.c.name == revision)):
+            return
+        insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+        claim = insert(storage_revisions).values(name=revision, applied_at=now).on_conflict_do_nothing()
+        if not c.scalar(claim.returning(storage_revisions.c.name)):
+            return
+        owner = prospects_table.join(engagements_table, p.engagement_id == e.id)
+        scope = case((e.tenant_id.is_not(None), literal("workspace:") + e.tenant_id),
+                     else_=literal("campaign:") + e.id)
+        address = func.lower(func.trim(p.email))
+        usable = func.nullif(address, "").is_not(None)
+        historical = select(scope, address, literal(now)).select_from(owner).where(
+            usable, p.status == "unsubscribed",
+        )
+        c.execute(insert(suppressions_table).from_select(
+            ["scope", "address", "created_at"], historical,
+        ).on_conflict_do_nothing())
+        # No network or model. Read only the old reply fields needed for the decision.
+        linked = owner.join(replies_table, (r.engagement_id == p.engagement_id) & (r.prospect_id == p.id))
+        messages = select(scope, address, r.classification, r.snippet).select_from(linked).where(
+            usable, p.status != "unsubscribed",
+        )
+        with c.execute(messages.execution_options(yield_per=500)) as rows:
+            for batch in rows.partitions(500):
+                from engine.services.inbound import explicit_opt_out
+                recovered = [
+                    {"scope": target, "address": email, "created_at": now}
+                    for target, email, label, snippet in batch
+                    if label in {"unsubscribe", "do_not_contact"} or explicit_opt_out(snippet)
+                ]
+                if recovered:
+                    c.execute(insert(suppressions_table).on_conflict_do_nothing(), recovered)
+        # A second campaign may already have a draft for this address. Materialize
+        # the hold on all matching contacts so list views, dispatch and exports agree.
+        known = select(s.address).select_from(
+            engagements_table.join(suppressions_table, s.scope == scope),
+        ).where(e.id == p.engagement_id, s.address == address).correlate(prospects_table)
+        c.execute(prospects_table.update().where(
+            p.status.in_(("new", "sent", "contacted", "replied", "delivery_review")), known.exists(),
+        ).values(status="unsubscribed"))
 
 
 def open_storage(url: str = "sqlite:///autoreach_engine.db") -> tuple[
@@ -717,6 +891,7 @@ def open_storage(url: str = "sqlite:///autoreach_engine.db") -> tuple[
 
     metadata.create_all(engine)
     _migrate_add_columns(engine)
+    _recover_historical_opt_outs(engine)
     if is_sqlite:
         with engine.begin() as conn:
             conn.exec_driver_sql("PRAGMA journal_mode=WAL")
@@ -734,11 +909,31 @@ def open_storage(url: str = "sqlite:///autoreach_engine.db") -> tuple[
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class ProspectLimitExceeded(ValueError):
+    """Adding the net-new contacts in an import would exceed the plan."""
+
+
 class SqliteStore:
     """Concrete `engine.core.protocols.Store` backed by SQLite/Postgres."""
 
     def __init__(self, holder: _EngineHolder) -> None:
         self._holder = holder
+
+    @contextmanager
+    def _campaign_write(self, engagement_id: str) -> Iterator[tuple[Connection, Optional[str]]]:
+        """Serialize check + insert across processes, including on existing databases."""
+        with self._holder.conn() as c:
+            if c.dialect.name == "sqlite" and not c.connection.driver_connection.in_transaction:
+                # The sqlite3 legacy transaction mode doesn't lock on a SELECT.
+                c.exec_driver_sql("BEGIN IMMEDIATE")
+            tenant_id = c.scalar(
+                select(engagements_table.c.tenant_id)
+                .where(engagements_table.c.id == engagement_id)
+                .with_for_update()
+            )
+            if tenant_id:
+                c.execute(select(tenants_table.c.id).where(tenants_table.c.id == tenant_id).with_for_update())
+            yield c, tenant_id
 
     # ── Tenants (M1) ──────────────────────────────────────────────────────
 
@@ -848,6 +1043,193 @@ class SqliteStore:
         with self._holder.conn() as c:
             c.execute(mailboxes_table.update().where(mailboxes_table.c.id == mailbox_id).values(**vals))
 
+    @staticmethod
+    def _deliveries(c: Connection, campaigns, now: datetime) -> int:
+        """Count send events plus reservations without those events, in the same snapshot."""
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        r, e = delivery_reservations.c, events_table.c
+        events = select(e.id).where(
+            e.engagement_id.in_(campaigns), e.kind == EventKind.EMAIL_SENT.value, e.occurred_at >= midnight,
+        )
+        pending = select(r.job_id).where(
+            r.engagement_id.in_(campaigns), r.created_at >= midnight,
+            ~select(e.id).where(e.job_id == r.job_id, e.kind == EventKind.EMAIL_SENT.value).exists(),
+        )
+        return int(c.scalar(select(func.count()).select_from(events.union_all(pending).subquery())))
+
+    def delivery_count(self, engagement_id: str, now: datetime) -> int:
+        with self._holder.conn() as c:
+            return self._deliveries(c, [engagement_id], now)
+
+    def reserve_delivery(
+        self, job_id: str, engagement_id: str, mailbox_id: Optional[str], *,
+        outbound_to: Optional[str] = None, prospect_id: Optional[str] = None,
+    ):
+        """Serialize quota checks across processes. Never hold locks while contacting a provider."""
+        from engine.policies.rate_limiter import RateLimitDecision, evaluate_send_policy
+
+        with self._campaign_write(engagement_id) as (c, tenant_id):
+            now = datetime.now(timezone.utc)
+            eng = c.execute(select(engagements_table).where(engagements_table.c.id == engagement_id)).first()
+            if eng is None or eng.status != "active":
+                return RateLimitDecision(False, "Campaign is not active.")
+            if outbound_to is not None and tenant_id:
+                a, p = audience_confirmations.c, prospects_table.c
+                address = outbound_to.strip().lower()
+                permitted = c.scalar(select(a.prospect_id).join(
+                    prospects_table, p.id == a.prospect_id,
+                ).where(
+                    a.engagement_id == engagement_id, a.prospect_id == prospect_id, a.email == address,
+                    p.engagement_id == engagement_id, func.lower(func.trim(p.email)) == address,
+                    p.status.in_(("new", "contacted", "sent")),
+                ))
+                if not permitted:
+                    return RateLimitDecision(False, "Confirm permission for this contact before sending.")
+                check = (eng.metadata_json or {}).get("deliverability_preflight") or {}
+                if not mailbox_id or not check.get("domain") or check.get("is_safe_to_send") is not True:
+                    return RateLimitDecision(False, "Connect Gmail and check the sending domain before sending.")
+                if not eng.monthly_budget_cents or eng.monthly_budget_cents < 0:
+                    return RateLimitDecision(False, "Set a positive monthly budget before sending.")
+            reservation = delivery_reservations.c
+            if c.scalar(select(reservation.job_id).where(reservation.job_id == job_id)):
+                return RateLimitDecision(False, "This delivery already has a reservation. Review delivery history.")
+            decision = evaluate_send_policy(eng.metadata_json or {}, self._deliveries(c, [engagement_id], now), now)
+            if not decision.allowed:
+                return decision
+            if tenant_id:
+                tenant = c.execute(select(tenants_table.c.plan, tenants_table.c.trial_ends_at)
+                                   .where(tenants_table.c.id == tenant_id)).first()
+                plan = effective_plan(tenant, now=now)
+                campaigns = select(engagements_table.c.id).where(engagements_table.c.tenant_id == tenant_id)
+                if self._deliveries(c, campaigns, now) >= get_plan_limits(plan or "free").max_emails_per_day:
+                    return RateLimitDecision(False, "Workspace daily send cap reached.")
+            if eng.monthly_budget_cents is not None:
+                # Each Gmail acceptance has a one-cent internal cost allocation.
+                # Count requests that have not yet produced a ledger debit too.
+                spent = self._budget_used_micro_usd(c, engagement_id, now)
+                if spent + 10_000 > eng.monthly_budget_cents * 10_000:
+                    return RateLimitDecision(False, "Monthly campaign budget exhausted.")
+            if prospect_id:
+                prospect = c.execute(select(prospects_table.c.status, prospects_table.c.email).where(
+                    prospects_table.c.id == prospect_id, prospects_table.c.engagement_id == engagement_id,
+                ).with_for_update()).first()
+                if (not prospect or not prospect.email or prospect.status in {"unsubscribed", "dead", "bounced", "delivery_review"}
+                        or c.scalar(select(suppressions_table.c.address).where(
+                            suppressions_table.c.scope == suppression_scope(engagement_id, tenant_id),
+                            suppressions_table.c.address == prospect.email.strip().lower(),
+                        ))):
+                    return RateLimitDecision(False, "Recipient is no longer eligible.")
+            if mailbox_id:
+                m = mailboxes_table.c
+                mb = c.execute(select(m.status, m.tenant_id, m.provider, m.email_address, m.max_emails_per_day, m.warmup_day,
+                                      m.emails_sent_today, m.last_send_reset, m.created_at)
+                               .where(m.id == mailbox_id).with_for_update()).first()
+                if not mb or mb.tenant_id != tenant_id or mb.status not in {"active", "warming"} or mb.provider != "gmail":
+                    return RateLimitDecision(False, "Active Gmail mailbox required.")
+                check = (eng.metadata_json or {}).get("deliverability_preflight") or {}
+                if check and (check.get("is_safe_to_send") is not True
+                              or mb.email_address.rpartition("@")[2].lower() != str(check.get("domain") or "").lower()):
+                    return RateLimitDecision(False, "Sending domain has not passed the campaign checks.")
+                last = _ensure_utc(mb.last_send_reset or mb.created_at)
+                count = mb.emails_sent_today if last.date() == now.date() else 0
+                from engine.services.mailbox_health import effective_daily_cap
+                if count >= effective_daily_cap(mb):
+                    return RateLimitDecision(False, "Mailbox daily send cap reached.")
+                c.execute(mailboxes_table.update().where(m.id == mailbox_id).values(
+                    emails_sent_today=count + 1, last_send_reset=now, updated_at=now,
+                ))
+            c.execute(delivery_reservations.insert().values(
+                job_id=job_id, engagement_id=engagement_id, mailbox_id=mailbox_id, outcome="running", created_at=now,
+            ))
+            return decision
+
+    @staticmethod
+    def _budget_used_micro_usd(c: Connection, engagement_id: str, now: datetime) -> int:
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        costs, reservations = cost_entries_table.c, delivery_reservations.c
+        spent = select(func.coalesce(func.sum(_entry_micro_usd()), 0)).where(
+            costs.engagement_id == engagement_id, costs.occurred_at >= start,
+        ).scalar_subquery()
+        pending = select(func.count()).select_from(delivery_reservations).where(
+            reservations.engagement_id == engagement_id, reservations.created_at >= start,
+            ~select(costs.id).where(costs.job_id == reservations.job_id, costs.category == "email_send").exists(),
+        ).scalar_subquery()
+        h = cost_holds_table.c
+        holds = select(func.coalesce(func.sum(h.estimated_micro_usd), 0)).where(
+            h.engagement_id == engagement_id, h.created_at >= start,
+        ).scalar_subquery()
+        return int(c.scalar(select(spent + pending * 10_000 + holds)))
+
+    def hold_cost(self, engagement_id: str, key: str, *, estimated_micro_usd: int = 10_000) -> bool:
+        """Reserve an estimate before paid work. Repeated work with the same key cannot double-charge."""
+        if estimated_micro_usd <= 0:
+            raise ValueError("Paid work requires a positive cost estimate.")
+        with self._campaign_write(engagement_id) as (c, _):
+            now = datetime.now(timezone.utc)
+            row = c.execute(select(engagements_table.c.monthly_budget_cents).where(
+                engagements_table.c.id == engagement_id,
+            )).first()
+            if row is None:
+                return False
+            if row.monthly_budget_cents is not None:
+                spent = self._budget_used_micro_usd(c, engagement_id, now)
+                if spent + estimated_micro_usd > row.monthly_budget_cents * 10_000:
+                    return False
+            if c.scalar(select(cost_entries_table.c.id).where(cost_entries_table.c.id == key)):
+                return False
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            stmt = insert(cost_holds_table).values(
+                key=key, engagement_id=engagement_id, estimated_micro_usd=estimated_micro_usd, created_at=now,
+            ).on_conflict_do_nothing(index_elements=["key"])
+            return c.scalar(stmt.returning(cost_holds_table.c.key)) is not None
+
+    def release_cost(self, key: str) -> None:
+        with self._holder.conn() as c:
+            c.execute(cost_holds_table.delete().where(cost_holds_table.c.key == key))
+
+    def finish_delivery(self, job_id: str, *, outcome: str) -> None:
+        """Release capacity only on a confirmed failure or preview. Unknown is never safe to retry."""
+        if outcome not in {"accepted", "unknown", "failed"}:
+            raise ValueError("Invalid delivery outcome")
+        r = delivery_reservations.c
+        with self._holder.conn() as c:
+            current = (r.job_id == job_id) & (r.outcome == "running")
+            if outcome != "failed":
+                c.execute(delivery_reservations.update().where(current).values(outcome=outcome))
+                return
+            held = c.execute(delivery_reservations.delete().where(current).returning(
+                r.mailbox_id, r.created_at,
+            )).first()
+            if held and held.mailbox_id:
+                m = mailboxes_table.c
+                next_day = _ensure_utc(held.created_at).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+                c.execute(mailboxes_table.update().where(
+                    m.id == held.mailbox_id, m.emails_sent_today > 0, m.last_send_reset < next_day,
+                ).values(emails_sent_today=m.emails_sent_today - 1))
+
+    def advance_warming_mailbox(self, mailbox_id: str, *, expected_day: int, final_day: int) -> bool:
+        """One ramp step per elapsed day, without a stale write of counters or connection state."""
+        m = mailboxes_table.c
+        now = datetime.now(timezone.utc)
+        next_day = expected_day + 1
+        stmt = mailboxes_table.update().where(
+            m.id == mailbox_id, m.status == "warming", m.warmup_day == expected_day,
+            m.created_at <= now - timedelta(days=next_day),
+        ).values(warmup_day=next_day, status="active" if next_day >= final_day else "warming",
+                 updated_at=now)
+        with self._holder.conn() as c:
+            return c.scalar(stmt.returning(m.id)) is not None
+
+    def reset_daily_mailbox_counts(self) -> int:
+        now = datetime.now(timezone.utc)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        m = mailboxes_table.c
+        with self._holder.conn() as c:
+            stmt = mailboxes_table.update().where(
+                m.emails_sent_today > 0, func.coalesce(m.last_send_reset, m.created_at) < midnight,
+            ).values(emails_sent_today=0, last_send_reset=now, updated_at=now)
+            return len(c.execute(stmt.returning(m.id)).all())
+
     def bump_mailbox_send_count(self, mailbox_id: str, *, amount: int = 1) -> None:
         """Atomically increment today's send counter — feeds the daily-cap gate.
 
@@ -900,15 +1282,28 @@ class SqliteStore:
         with self._holder.conn() as c:
             return [dict(r._mapping) for r in c.execute(stmt).all()]
 
-    def attach_orphaned_reply(self, orphan_id: str, prospect_id: str) -> bool:
+    def attach_orphaned_reply(self, orphan_id: str, prospect_id: str, *, tenant_id: Optional[str] = None) -> bool:
+        """Attach for manual review and stop the prospect sequence in the same transaction.
+
+        The sender may be a colleague. Do not automatically redirect a reply
+        to the selected contact, or mark them as the author of an opt-out.
+        """
+        orphan = orphaned_replies_table.c
         with self._holder.conn() as c:
-            existing = c.execute(select(orphaned_replies_table.c.id).where(
-                orphaned_replies_table.c.id == orphan_id)).first()
-            if not existing:
+            conditions = [orphan.id == orphan_id, orphan.status == "unmatched"]
+            if tenant_id is not None:
+                conditions.append(orphan.tenant_id == tenant_id)
+            owned = select(prospects_table.c.id).where(prospects_table.c.id == prospect_id)
+            if tenant_id is not None:
+                owned = owned.where(prospects_table.c.tenant_id == tenant_id)
+            stmt = orphaned_replies_table.update().where(*conditions, owned.exists()).values(
+                attached_prospect_id=prospect_id, status="attached",
+            )
+            if not c.scalar(stmt.returning(orphan.id)):
                 return False
-            c.execute(orphaned_replies_table.update().where(
-                orphaned_replies_table.c.id == orphan_id).values(
-                attached_prospect_id=prospect_id, status="attached"))
+            c.execute(prospects_table.update().where(
+                prospects_table.c.id == prospect_id, prospects_table.c.status.in_(("new", "sent", "contacted")),
+            ).values(status="replied"))
             return True
 
     def ignore_orphaned_reply(self, orphan_id: str, *, tenant_id: Optional[str] = None) -> bool:
@@ -925,7 +1320,9 @@ class SqliteStore:
 
     # ── Engagements ───────────────────────────────────────────────────────
 
-    def save_engagement(self, engagement: Engagement, *, tenant_id: Optional[str] = None) -> None:
+    def save_engagement(
+        self, engagement: Engagement, *, tenant_id: Optional[str] = None, enforce_plan: bool = False,
+    ) -> None:
         values = {
             "id": engagement.id,
             "tenant_id": tenant_id or getattr(engagement, "tenant_id", None),
@@ -942,13 +1339,123 @@ class SqliteStore:
             "metadata_json": dict(engagement.metadata),
         }
         with self._holder.conn() as c:
+            if enforce_plan:
+                # Serialize only this workspace, including when it has no existing campaigns.
+                if c.dialect.name == "sqlite" and not c.connection.driver_connection.in_transaction:
+                    c.exec_driver_sql("BEGIN IMMEDIATE")
+                tenant = c.execute(select(tenants_table).where(
+                    tenants_table.c.id == tenant_id,
+                ).with_for_update()).first()
+                if not tenant:
+                    raise CampaignLimitExceeded("The workspace is no longer available.")
+                limits = get_plan_limits(effective_plan(tenant))
+                active = c.scalar(select(func.count()).select_from(engagements_table).where(
+                    engagements_table.c.tenant_id == tenant_id, engagements_table.c.status != "cancelled",
+                ))
+                if active >= limits.max_campaigns:
+                    raise CampaignLimitExceeded(
+                        f"Plan '{limits.plan}' allows {limits.max_campaigns} campaign(s). Upgrade to add more."
+                    )
+                c.execute(engagements_table.insert().values(**values))
+                return
             existing = c.execute(
                 select(engagements_table.c.id).where(engagements_table.c.id == engagement.id)
             ).first()
             if existing:
+                # A settings save must never undo an archive, even with a stale read.
+                values["status"] = case((engagements_table.c.status == "cancelled", "cancelled"),
+                                        else_=engagement.status)
                 c.execute(engagements_table.update().where(engagements_table.c.id == engagement.id).values(**values))
             else:
                 c.execute(engagements_table.insert().values(**values))
+
+    def audience_confirmed(self, engagement_id: str) -> bool:
+        p, a = prospects_table.c, audience_confirmations.c
+        missing = select(p.id).where(
+            p.engagement_id == engagement_id,
+            p.status.in_(("new", "contacted", "sent")),
+            func.nullif(func.trim(p.email), "").is_not(None),
+            ~select(a.prospect_id).where(
+                a.engagement_id == engagement_id, a.prospect_id == p.id, a.email == func.lower(func.trim(p.email)),
+            ).exists(),
+        )
+        with self._holder.conn() as c:
+            return not c.scalar(select(missing.exists()))
+
+    @staticmethod
+    def _audience_revision(c: Connection, engagement_id: str, *, lock: bool = False) -> str:
+        """Fingerprint the reviewed recipients independently of count and presentation order."""
+        import hashlib
+        p = prospects_table.c
+        stmt = select(p.id, p.email, p.status).where(p.engagement_id == engagement_id).order_by(p.id)
+        if lock:
+            stmt = stmt.with_for_update()
+        digest = hashlib.sha256(engagement_id.encode())
+        with c.execute(stmt.execution_options(yield_per=500)) as rows:
+            for person, email, status in rows:
+                eligible = status in {"new", "contacted", "sent"}
+                item = [person, (email or "").strip().lower(), eligible]
+                digest.update(_json.dumps(item, separators=(",", ":")).encode() + b"\n")
+        return digest.hexdigest()
+
+    def audience_revision(self, engagement_id: str) -> str:
+        with self._holder.conn() as c:
+            return self._audience_revision(c, engagement_id)
+
+    def activate_audience(
+        self, engagement_id: str, *, tenant_id: str, operator_id: str, expected_contacts: int,
+        expected_revision: str,
+    ) -> bool:
+        """Record the exact reviewed addresses and activation in one campaign transaction."""
+        from uuid import uuid4
+
+        e, p = engagements_table.c, prospects_table.c
+        with self._campaign_write(engagement_id) as (c, owner):
+            if tenant_id != owner:
+                return False
+            scope = p.engagement_id == engagement_id
+            count = c.scalar(select(func.count()).select_from(prospects_table).where(scope))
+            if (count != expected_contacts or count < 1 or not expected_revision
+                    or self._audience_revision(c, engagement_id, lock=True) != expected_revision):
+                return False
+            stmt = engagements_table.update().where(
+                e.id == engagement_id, e.tenant_id == tenant_id, e.status != "cancelled",
+            ).values(status="active")
+            if not c.scalar(stmt.returning(e.id)):
+                return False
+            event_id = "audience_" + uuid4().hex
+            now = datetime.now(timezone.utc)
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            reviewed = select(
+                p.engagement_id, p.id, func.lower(func.trim(p.email)), literal(event_id),
+                literal(now, type_=DateTime(timezone=True)),
+            ).where(scope, p.status.in_(("new", "contacted", "sent")),
+                    func.nullif(func.trim(p.email), "").is_not(None))
+            record = insert(audience_confirmations).from_select(
+                ["engagement_id", "prospect_id", "email", "event_id", "confirmed_at"], reviewed,
+            )
+            c.execute(record.on_conflict_do_update(
+                index_elements=["prospect_id"],
+                set_={"email": record.excluded.email, "event_id": event_id, "confirmed_at": now},
+                where=audience_confirmations.c.email != record.excluded.email,
+            ))
+            c.execute(events_table.insert().values(
+                id=event_id, kind=EventKind.AUDIENCE_CONFIRMED.value, engagement_id=engagement_id,
+                occurred_at=now, payload={"operator_id": operator_id, "contact_count": count,
+                                          "audience_revision": expected_revision},
+            ))
+            return True
+
+    def set_campaign_status(self, engagement_id: str, *, tenant_id: str, status: str) -> bool:
+        """Do not revive an archived campaign or overwrite concurrent changes to its settings."""
+        if status not in {"active", "paused", "cancelled"}:
+            raise ValueError("Unknown campaign status")
+        e = engagements_table.c
+        stmt = engagements_table.update().where(e.id == engagement_id, e.tenant_id == tenant_id)
+        if status != "cancelled":
+            stmt = stmt.where(e.status != "cancelled")
+        with self._holder.conn() as c:
+            return c.scalar(stmt.values(status=status).returning(e.id)) is not None
 
     def get_engagement(self, engagement_id: str, *, tenant_id: Optional[str] = None) -> Optional[Engagement]:
         with self._holder.conn() as c:
@@ -1015,6 +1522,79 @@ class SqliteStore:
 
     # ── Prospects ─────────────────────────────────────────────────────────
 
+    def prospect_counts(self, engagement_id: str) -> tuple[int, int]:
+        has_email = func.nullif(func.trim(prospects_table.c.email), "")
+        stmt = select(func.count(), func.count(has_email)).select_from(prospects_table).where(
+            prospects_table.c.engagement_id == engagement_id
+        )
+        with self._holder.conn() as c:
+            total, with_email = c.execute(stmt).one()
+        return total, with_email
+
+    def import_prospects(
+        self, engagement_id: str, prospects: list[Prospect], *, max_total: Optional[int] = None,
+        account: Optional[Account] = None,
+    ) -> int:
+        """One all-or-nothing import. The caller normalizes and deduplicates the file."""
+        if not prospects:
+            return 0
+        with self._campaign_write(engagement_id) as (c, tenant_id):
+            existing = {
+                email.strip().lower() for email in c.scalars(
+                    select(prospects_table.c.email).where(prospects_table.c.engagement_id == engagement_id)
+                ) if email
+            }
+            new = [p for p in prospects if p.email not in existing]
+            if not new:
+                return 0
+            if max_total is not None:
+                if tenant_id:
+                    tenant = c.execute(select(tenants_table).where(tenants_table.c.id == tenant_id)).first()
+                    max_total = min(max_total, get_plan_limits(effective_plan(tenant)).max_leads_total)
+                current = c.scalar(select(func.count()).select_from(prospects_table).where(
+                    prospects_table.c.tenant_id == tenant_id
+                ))
+                if current + len(new) > max_total:
+                    raise ProspectLimitExceeded(f"Plan allows {max_total} leads total (currently {current}). "
+                                                f"This file would add {len(new)}. No changes were made.")
+            if account is not None:
+                if account.tenant_id != tenant_id or account.engagement_id != engagement_id:
+                    raise ValueError("Account must belong to the imported campaign")
+                insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+                statement = insert(accounts_table).values(
+                    id=account.id, tenant_id=tenant_id, engagement_id=engagement_id,
+                    company_domain=account.company_domain, company_name=account.company_name,
+                    created_at=account.created_at, updated_at=account.updated_at, evidence_json=[],
+                )
+                c.execute(statement.on_conflict_do_update(
+                    index_elements=["id"],
+                    set_={"updated_at": account.updated_at,
+                          "company_name": account.company_name or accounts_table.c.company_name},
+                ))
+            scope = suppression_scope(engagement_id, tenant_id)
+            p_cols = prospects_table.c
+            owner = p_cols.tenant_id == tenant_id if tenant_id else p_cols.engagement_id == engagement_id
+            for start in range(0, len(new), 500):
+                batch = new[start:start + 500]
+                addresses = [p.email for p in batch]
+                suppressed = set(c.scalars(select(suppressions_table.c.address).where(
+                    suppressions_table.c.scope == scope, suppressions_table.c.address.in_(addresses),
+                )))
+                # Include opt-outs recorded before the suppression table existed.
+                normalized = func.lower(func.trim(p_cols.email))
+                suppressed.update(c.scalars(select(normalized).where(
+                    owner, p_cols.status == "unsubscribed", normalized.in_(addresses),
+                )))
+                c.execute(prospects_table.insert(), [
+                    {"id": p.id, "tenant_id": tenant_id, "engagement_id": engagement_id,
+                     "email": p.email, "full_name": p.full_name, "company": p.company, "title": p.title,
+                     "raw": dict(p.raw), "research": dict(p.research),
+                     "status": "unsubscribed" if p.email in suppressed else p.status,
+                     "created_at": p.created_at}
+                    for p in batch
+                ])
+            return len(new)
+
     def save_prospect(self, prospect: Prospect, *, tenant_id: Optional[str] = None) -> None:
         if tenant_id is None:
             with self._holder.conn() as c:
@@ -1040,6 +1620,14 @@ class SqliteStore:
         with self._holder.conn() as c:
             existing = c.execute(select(prospects_table.c.id).where(prospects_table.c.id == prospect.id)).first()
             if existing:
+                # A stale save cannot restore eligibility after a withdrawal or review hold.
+                old_status = prospects_table.c.status
+                values["status"] = case(
+                    (old_status == "unsubscribed", "unsubscribed"),
+                    ((old_status == "delivery_review") & literal(prospect.status in {"new", "contacted", "sent"}),
+                     "delivery_review"),
+                    else_=prospect.status,
+                )
                 c.execute(prospects_table.update().where(prospects_table.c.id == prospect.id).values(**values))
             else:
                 c.execute(prospects_table.insert().values(**values))
@@ -1105,17 +1693,69 @@ class SqliteStore:
         limit: int = 100,
         tenant_id: Optional[str] = None,
         cursor: Optional[str] = None,  # M10: keyset pagination
+        unplanned_only: bool = False,
     ) -> Iterable[Prospect]:
         stmt = select(prospects_table).where(prospects_table.c.engagement_id == engagement_id)
         if tenant_id is not None:
             stmt = stmt.where(prospects_table.c.tenant_id == tenant_id)
         if status is not None:
             stmt = stmt.where(prospects_table.c.status == status)
+        if unplanned_only:
+            # Exclude claimed and rejected first steps BEFORE applying the batch limit.
+            planned = select(jobs_table.c.prospect_id).where(
+                jobs_table.c.engagement_id == engagement_id,
+                jobs_table.c.kind == JobKind.EMAIL_SEND.value,
+                jobs_table.c.prospect_id.is_not(None),
+            )
+            stmt = stmt.where(prospects_table.c.id.not_in(planned),
+                              func.nullif(func.trim(prospects_table.c.email), "").is_not(None))
         if cursor is not None:
             stmt = stmt.where(prospects_table.c.id > cursor)
         stmt = stmt.order_by(prospects_table.c.id).limit(limit)
         with self._holder.conn() as c:
             return [_row_to_prospect(r) for r in c.execute(stmt).all()]
+
+    def sequence_progress(
+        self, engagement_id: str, *, delays: list[int], now: datetime, limit: int,
+    ) -> tuple[int, list[tuple[Prospect, int]]]:
+        """Select due follow-ups before applying the batch size. No rolling event window."""
+        from engine.services.inbound import deferred
+
+        e, j, p = events_table.c, jobs_table.c, prospects_table.c
+        outbound = (
+            select(e.prospect_id, func.count().label("sent"), func.max(e.occurred_at).label("latest"))
+            .outerjoin(jobs_table, j.id == e.job_id)
+            .where(e.engagement_id == engagement_id, e.kind == EventKind.EMAIL_SENT.value,
+                   or_(j.kind.is_(None), j.kind == JobKind.EMAIL_SEND.value))
+            .group_by(e.prospect_id).subquery()
+        )
+        history = outbound.c
+        with self._holder.conn() as c:
+            total = int(c.scalar(select(func.coalesce(func.sum(history.sent), 0))))
+            if not total or not delays or limit < 1:
+                return total, []
+            eligible = or_(*(
+                (history.sent == step) & (history.latest <= now - timedelta(days=days))
+                for step, days in enumerate(delays, start=1)
+            ))
+            planned = select(j.id).where(
+                j.engagement_id == engagement_id, j.prospect_id == p.id, j.kind == JobKind.EMAIL_SEND.value,
+                j.payload["step"].as_string().cast(String) == (history.sent + 1).cast(String),
+            ).exists()
+            stmt = (select(prospects_table, history.sent)
+                    .join(outbound, history.prospect_id == p.id)
+                    .where(p.engagement_id == engagement_id, p.status == "contacted",
+                           func.nullif(func.trim(p.email), "").is_not(None), eligible, ~planned)
+                    .order_by(history.latest, p.id))
+            due = []
+            with c.execute(stmt.execution_options(yield_per=limit)) as rows:
+                for row in rows:
+                    contact = _row_to_prospect(row)
+                    if not deferred(contact.raw, now):
+                        due.append((contact, int(row.sent)))
+                    if len(due) == limit:
+                        break
+            return total, due
 
     def list_prospects_cursor(
         self,
@@ -1124,11 +1764,14 @@ class SqliteStore:
         cursor: Optional[str] = None,
         limit: int = 50,
         tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> "tuple[list[Prospect], Optional[str]]":
         """M10: keyset cursor pagination. Returns (items, next_cursor)."""
         stmt = select(prospects_table).where(prospects_table.c.engagement_id == engagement_id)
         if tenant_id is not None:
             stmt = stmt.where(prospects_table.c.tenant_id == tenant_id)
+        if status:
+            stmt = stmt.where(prospects_table.c.status == status)
         if cursor:
             stmt = stmt.where(prospects_table.c.id > cursor)
         stmt = stmt.order_by(prospects_table.c.id.asc()).limit(limit + 1)
@@ -1141,18 +1784,10 @@ class SqliteStore:
 
     # ── Jobs ──────────────────────────────────────────────────────────────
 
-    def save_job(self, job: Job) -> None:
-        job.updated_at = datetime.now(timezone.utc)
-        tenant_id = None
-        with self._holder.conn() as c:
-            row = c.execute(
-                select(engagements_table.c.tenant_id).where(
-                    engagements_table.c.id == job.engagement_id
-                )
-            ).first()
-            tenant_id = row.tenant_id if row else None
-        values = {
-            "id": job.id, "tenant_id": tenant_id, "engagement_id": job.engagement_id,
+    @staticmethod
+    def _job_values(job: Job) -> dict[str, Any]:
+        return {
+            "id": job.id, "engagement_id": job.engagement_id,
             "agent_id": job.agent_id, "kind": job.kind.value,
             "payload": dict(job.payload), "state": job.state,
             "prospect_id": job.prospect_id, "parent_job_id": job.parent_job_id,
@@ -1162,12 +1797,49 @@ class SqliteStore:
             "last_error": job.last_error, "result": dict(job.result),
             "created_at": job.created_at, "updated_at": job.updated_at,
         }
+
+    def create_job_once(self, job: Job) -> bool:
+        """Only the winning planner may publish JOB_CREATED."""
         with self._holder.conn() as c:
-            existing = c.execute(select(jobs_table.c.id).where(jobs_table.c.id == job.id)).first()
-            if existing:
-                c.execute(jobs_table.update().where(jobs_table.c.id == job.id).values(**values))
-            else:
-                c.execute(jobs_table.insert().values(**values))
+            values = self._job_values(job)
+            values["tenant_id"] = c.scalar(select(engagements_table.c.tenant_id).where(
+                engagements_table.c.id == job.engagement_id
+            ))
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            stmt = insert(jobs_table).values(**values).on_conflict_do_nothing(index_elements=["id"])
+            return c.scalar(stmt.returning(jobs_table.c.id)) is not None
+
+    def update_job_if_current(self, job: Job, *, previous: str, active: bool = False) -> bool:
+        """Compare-and-set on state and revision. Never revive another worker's stale copy."""
+        stmt = jobs_table.update().where(
+            jobs_table.c.id == job.id, jobs_table.c.engagement_id == job.engagement_id,
+            jobs_table.c.state == previous, jobs_table.c.updated_at == job.updated_at,
+        )
+        if active:
+            stmt = stmt.where(select(engagements_table.c.id).where(
+                engagements_table.c.id == job.engagement_id,
+                engagements_table.c.status == "active",
+            ).exists())
+        now = datetime.now(timezone.utc)
+        values = self._job_values(job)
+        values["updated_at"] = now
+        with self._holder.conn() as c:
+            changed = c.scalar(stmt.values(**values).returning(jobs_table.c.id)) is not None
+        if changed:
+            job.updated_at = now
+        return changed
+
+    def save_job(self, job: Job) -> None:
+        """Persist an already claimed job or seed a new one."""
+        job.updated_at = datetime.now(timezone.utc)
+        values = self._job_values(job)
+        with self._holder.conn() as c:
+            values["tenant_id"] = c.scalar(select(engagements_table.c.tenant_id).where(
+                engagements_table.c.id == job.engagement_id
+            ))
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            stmt = insert(jobs_table).values(**values)
+            c.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=values))
 
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._holder.conn() as c:
@@ -1199,6 +1871,54 @@ class SqliteStore:
         with self._holder.conn() as c:
             return [_row_to_job(r) for r in c.execute(stmt).all()]
 
+    def mark_delivery_unknown(self, job: Job) -> bool:
+        """Commit the reconciliation marker, quota and event together for one running revision."""
+        from engine.core.state import JobState
+
+        j, d = jobs_table.c, delivery_reservations.c
+        now = datetime.now(timezone.utc)
+        message = "Delivery outcome unknown. Check Sent before taking any further action."
+        state = JobState.DELIVERY_UNKNOWN.value
+        with self._holder.conn() as c:
+            stmt = jobs_table.update().where(
+                j.id == job.id, j.engagement_id == job.engagement_id,
+                j.updated_at == job.updated_at, j.state == JobState.RUNNING.value,
+            ).values(state=state, result={"delivery_unknown": True}, last_error=message, updated_at=now)
+            if c.scalar(stmt.returning(j.id)) is None:
+                return False
+            c.execute(delivery_reservations.update().where(
+                d.job_id == job.id, d.outcome == "running",
+            ).values(outcome="unknown"))
+            c.execute(events_table.insert().values(
+                id="unknown_" + job.id, kind=EventKind.DELIVERY_UNKNOWN.value,
+                engagement_id=job.engagement_id, prospect_id=job.prospect_id, job_id=job.id,
+                payload={"requires_reconciliation": True}, occurred_at=now,
+            ))
+        job.updated_at, job.state, job.last_error = now, state, message
+        job.result = {"delivery_unknown": True}
+        return True
+
+    def interrupted_deliveries(
+        self, cutoff: datetime, *, tenant_id: Optional[str], engagement_id: Optional[str],
+    ):
+        j = jobs_table.c
+        stmt = select(jobs_table).where(
+            j.state == "running", j.kind.in_((JobKind.EMAIL_SEND.value, JobKind.EMAIL_REPLY_SEND.value)),
+            j.updated_at < cutoff,
+        )
+        if engagement_id is not None:
+            stmt = stmt.where(j.engagement_id == engagement_id)
+        if tenant_id is not None:
+            stmt = stmt.where(j.tenant_id == tenant_id)
+        with self._holder.conn() as c:
+            return [_row_to_job(row) for row in c.execute(stmt.order_by(j.updated_at).limit(100))]
+
+    def count_jobs(self, engagement_id: str, state: str) -> int:
+        with self._holder.conn() as c:
+            return int(c.scalar(select(func.count()).select_from(jobs_table).where(
+                jobs_table.c.engagement_id == engagement_id, jobs_table.c.state == state,
+            )))
+
     def list_jobs_by_state(
         self,
         state: str,
@@ -1215,20 +1935,233 @@ class SqliteStore:
 
     # ── Replies ───────────────────────────────────────────────────────────
 
-    def save_reply(self, reply: Reply) -> None:
-        values = {
+    def claim_reply_polls(self, *, limit: int = 5) -> list[tuple[str, str]]:
+        """One campaign per due mailbox, rotating across active campaigns with accepted threads.
+
+        No Google requests inside the transaction. A lost task becomes eligible on
+        the next pass. Overlapping beat instances cannot both claim the same slot.
+        """
+        now = datetime.now(timezone.utc)
+        e, m, a, p, r = (events_table.c, mailboxes_table.c, engagements_table.c,
+                         prospects_table.c, reply_poll_schedule.c)
+        thread = e.payload["gmail_thread_id"].as_string()
+        next_campaign = func.coalesce(
+            func.min(case((a.id > r.campaign_id, a.id))), func.min(a.id),
+        ).label("campaign_id")
+        candidates = (select(m.id, next_campaign)
+            .select_from(events_table)
+            .join(engagements_table, a.id == e.engagement_id)
+            .join(prospects_table, (p.id == e.prospect_id) & (p.engagement_id == a.id))
+            .join(mailboxes_table, (m.id == e.payload["mailbox_id"].as_string()) & (m.tenant_id == a.tenant_id))
+            .outerjoin(reply_poll_schedule, r.mailbox_id == m.id)
+            .where(a.status == "active", m.status.in_(("active", "warming")), m.provider == "gmail",
+                   p.status.in_(("new", "sent", "contacted", "replied")), p.email.is_not(None),
+                   e.kind == EventKind.EMAIL_SENT.value, thread.is_not(None), thread != "",
+                   or_(r.next_due.is_(None), r.next_due <= now))
+            .group_by(m.id, r.next_due)
+            .order_by(r.next_due.asc().nulls_first(), m.id).limit(limit))
+        claimed = []
+        with self._holder.conn() as c:
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            for mailbox, campaign in c.execute(candidates).all():
+                next_due = now + timedelta(minutes=5)
+                stmt = insert(reply_poll_schedule).values(
+                    mailbox_id=mailbox, campaign_id=campaign, next_due=next_due,
+                ).on_conflict_do_update(
+                    index_elements=["mailbox_id"],
+                    set_={"campaign_id": campaign, "next_due": next_due}, where=r.next_due <= now,
+                )
+                if c.scalar(stmt.returning(r.mailbox_id)):
+                    claimed.append((campaign, mailbox))
+        return claimed
+
+    def pollable_threads(self, engagement_id: str, mailbox_id: Optional[str], *, after: str, limit: int):
+        """Page through actual sends. Unrelated events and unsent CSV rows cannot hide a thread."""
+        thread = events_table.c.payload["gmail_thread_id"].as_string()
+        query = (
+            select(prospects_table, thread.label("thread_id"))
+            .join(events_table, events_table.c.prospect_id == prospects_table.c.id)
+            .where(events_table.c.engagement_id == engagement_id,
+                   prospects_table.c.engagement_id == engagement_id,
+                   events_table.c.kind == EventKind.EMAIL_SENT.value,
+                   prospects_table.c.status.in_(("sent", "contacted", "new", "replied", "delivery_review")),
+                   prospects_table.c.email.is_not(None), thread.is_not(None), thread != "")
+        )
+        if mailbox_id:
+            query = query.where(events_table.c.payload["mailbox_id"].as_string() == mailbox_id)
+        # Some providers return multiple acceptances on a single thread. Group in a
+        # narrow subquery so Postgres never has to compare entire JSON values.
+        keys = query.with_only_columns(events_table.c.prospect_id, thread.label("tid")).distinct().subquery()
+        stmt = (select(prospects_table, keys.c.tid).join(keys, keys.c.prospect_id == prospects_table.c.id)
+                .order_by(keys.c.tid, keys.c.prospect_id).limit(limit))
+        if after:
+            stmt = stmt.where(keys.c.tid > after)
+        with self._holder.conn() as c:
+            return [(_row_to_prospect(r), r.tid) for r in c.execute(stmt)]
+
+    def claim_receipt(self, receipt_id: str, *, engagement_id: str, mailbox_id: Optional[str],
+                      thread_id: str, rfc_message_id: str, subject: str) -> bool:
+        """Acquire a short processing lease before classification. No DB lock during I/O."""
+        t = mail_receipts_table
+        now = datetime.now(timezone.utc)
+        with self._holder.conn() as c:
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            stmt = insert(t).values(
+                id=receipt_id, engagement_id=engagement_id, mailbox_id=mailbox_id, thread_id=thread_id,
+                rfc_message_id=rfc_message_id, subject=subject, outcome="processing", updated_at=now,
+            ).on_conflict_do_update(
+                index_elements=["id"], set_={"updated_at": now},
+                where=(t.c.outcome == "processing") & (t.c.updated_at < now - timedelta(minutes=10)),
+            )
+            return c.scalar(stmt.returning(t.c.id)) is not None
+
+    def hold_delivery_report(self, receipt_id: str, engagement_id: str, prospect_id: str) -> None:
+        """A mismatched report is neither a human response nor proof of a bounce."""
+        p, m = prospects_table.c, mail_receipts_table.c
+        with self._campaign_write(engagement_id) as (c, tenant):
+            claim = mail_receipts_table.update().where(
+                m.id == receipt_id, m.engagement_id == engagement_id, m.outcome == "processing",
+            ).values(outcome="review", updated_at=datetime.now(timezone.utc))
+            if not c.scalar(claim.returning(m.id)):
+                return
+            c.execute(prospects_table.update().where(
+                p.id == prospect_id, p.engagement_id == engagement_id,
+                p.status.in_(("new", "contacted", "sent")),
+            ).values(status="delivery_review"))
+
+    def finish_receipt(self, receipt_id: str, outcome: str, reply_id: Optional[str] = None) -> None:
+        t = mail_receipts_table
+        with self._holder.conn() as c:
+            c.execute(t.update().where(t.c.id == receipt_id).values(
+                outcome=outcome, reply_id=reply_id, updated_at=datetime.now(timezone.utc),
+            ))
+
+    def reply_origin(self, reply_id: str) -> dict | None:
+        t = mail_receipts_table
+        with self._holder.conn() as c:
+            row = c.execute(select(t).where(t.c.reply_id == reply_id)).mappings().first()
+            return dict(row) if row else None
+
+    def suppress_address(self, engagement_id: str, email: str) -> None:
+        """Keep one workspace opt-out, including when the originating campaign is archived."""
+        address = (email or "").strip().lower()
+        if not address:
+            return
+        with self._campaign_write(engagement_id) as (c, tenant):
+            self._suppress(c, engagement_id, tenant, address)
+
+    @staticmethod
+    def _suppress(c: Connection, engagement_id: str, tenant: Optional[str], address: str) -> None:
+        p = prospects_table.c
+        scope = suppression_scope(engagement_id, tenant)
+        owner = p.tenant_id == tenant if tenant else p.engagement_id == engagement_id
+        insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+        c.execute(insert(suppressions_table).values(
+            scope=scope, address=address, created_at=datetime.now(timezone.utc),
+        ).on_conflict_do_nothing(index_elements=["scope", "address"]))
+        c.execute(prospects_table.update().where(
+            owner, func.lower(func.trim(p.email)) == address,
+        ).values(status="unsubscribed"))
+
+    def address_suppressed(self, engagement_id: str, email: str) -> bool:
+        p, s = prospects_table.c, suppressions_table.c
+        tenant = self.get_engagement_tenant_id(engagement_id)
+        scope = suppression_scope(engagement_id, tenant)
+        address = (email or "").strip().lower()
+        owner = p.tenant_id == tenant if tenant else p.engagement_id == engagement_id
+        with self._holder.conn() as c:
+            registered = select(s.address).where(s.scope == scope, s.address == address).exists()
+            legacy = select(p.id).where(owner, p.status == "unsubscribed",
+                                        func.lower(func.trim(p.email)) == address).exists()
+            return bool(c.scalar(select(registered | legacy)))
+
+    def count_replies(self, engagement_id: str, *, status: str) -> int:
+        with self._holder.conn() as c:
+            return int(c.scalar(select(func.count()).select_from(replies_table).where(
+                replies_table.c.engagement_id == engagement_id, replies_table.c.status == status,
+            )))
+
+    def campaign_export(self, engagement_id: str, tenant_id: str):
+        from engine.storage.handoff import stream_snapshot
+        return stream_snapshot(self._holder.engine, engagement_id, tenant_id)
+
+    @staticmethod
+    def _reply_values(reply: Reply) -> dict:
+        return {
             "id": reply.id, "engagement_id": reply.engagement_id,
             "prospect_id": reply.prospect_id, "job_id": reply.job_id,
             "snippet": reply.snippet, "classification": reply.classification,
             "suggested_reply": reply.suggested_reply, "status": reply.status,
             "received_at": reply.received_at, "external_message_id": reply.external_message_id,
         }
+
+    def commit_inbound_reply(self, reply: Reply, event: Event, receipt_id: str) -> None:
+        """Commit the reply, its mailbox origin, stop decision and receipt together."""
+        p, m = prospects_table.c, mail_receipts_table.c
+        with self._campaign_write(reply.engagement_id) as (c, tenant):
+            claim = mail_receipts_table.update().where(
+                m.id == receipt_id, m.engagement_id == reply.engagement_id,
+                m.outcome == "processing", m.reply_id.is_(None),
+            ).values(outcome="reply", reply_id=reply.id, updated_at=datetime.now(timezone.utc))
+            if not c.scalar(claim.returning(m.id)):
+                raise ValueError("This message is no longer awaiting processing.")
+            person = (p.engagement_id == reply.engagement_id) & (p.id == reply.prospect_id)
+            email = c.scalar(select(p.email).where(person).with_for_update())
+            if not email or not email.strip():
+                raise ValueError("Reply contact is no longer available.")
+            if reply.classification in {"unsubscribe", "do_not_contact"}:
+                self._suppress(c, reply.engagement_id, tenant, email.strip().lower())
+            else:
+                c.execute(prospects_table.update().where(
+                    person, p.status.in_(("new", "sent", "contacted", "delivery_review")),
+                ).values(status="replied"))
+            c.execute(replies_table.insert().values(**self._reply_values(reply)))
+            c.execute(events_table.insert().values(
+                id=event.id, kind=event.kind.value, engagement_id=event.engagement_id,
+                prospect_id=event.prospect_id, job_id=event.job_id, occurred_at=event.occurred_at,
+                payload=dict(event.payload),
+            ))
+
+    def save_reply(self, reply: Reply) -> None:
+        values = self._reply_values(reply)
         with self._holder.conn() as c:
             existing = c.execute(select(replies_table.c.id).where(replies_table.c.id == reply.id)).first()
             if existing:
                 c.execute(replies_table.update().where(replies_table.c.id == reply.id).values(**values))
             else:
                 c.execute(replies_table.insert().values(**values))
+
+    def edit_pending_reply(self, reply_id: str, *, draft: Optional[str] = None, discard: bool = False) -> bool:
+        """Do not overwrite a reply after a send has started."""
+        r, j = replies_table.c, jobs_table.c
+        claimed = select(j.id).where(j.id == "reply_send_" + reply_id, j.state != "failed").exists()
+        values = {"status": "discarded"} if discard else {"suggested_reply": draft or ""}
+        with self._holder.conn() as c:
+            stmt = replies_table.update().where(
+                r.id == reply_id, r.status.in_(("pending", "approved")), ~claimed,
+            ).values(**values)
+            return c.scalar(stmt.returning(r.id)) is not None
+
+    def finalize_reply(self, reply_id: str, *, body: Optional[str] = None) -> bool:
+        """A single transition and its event commit together, even on double approval."""
+        r = replies_table.c
+        values = {"status": "sent"}
+        if body is not None:
+            values["suggested_reply"] = body
+        with self._holder.conn() as c:
+            row = c.execute(replies_table.update().where(
+                r.id == reply_id, r.status.in_(("pending", "approved")),
+            ).values(**values).returning(r.engagement_id, r.prospect_id)).first()
+            if not row:
+                return False
+            c.execute(events_table.insert().values(
+                id="reply_sent_" + reply_id, kind=EventKind.REPLY_SENT.value,
+                engagement_id=row.engagement_id, prospect_id=row.prospect_id,
+                job_id="reply_send_" + reply_id if body is not None else None,
+                payload={"reply_id": reply_id, "source": "provider" if body is not None else "operator"},
+                occurred_at=datetime.now(timezone.utc),
+            ))
+            return True
 
     def get_reply(self, reply_id: str) -> Optional[Reply]:
         with self._holder.conn() as c:
@@ -1245,22 +2178,125 @@ class SqliteStore:
         with self._holder.conn() as c:
             return [_row_to_reply(r) for r in c.execute(stmt).all()]
 
-    def get_reply_by_external_id(self, external_message_id: str) -> Optional[Reply]:
+    def get_reply_by_external_id(
+        self, external_message_id: str, *, engagement_id: str | None = None,
+        unlinked_prospect_id: str | None = None,
+    ) -> Optional[Reply]:
+        stmt = select(replies_table).where(replies_table.c.external_message_id == external_message_id)
+        if unlinked_prospect_id is not None:
+            m = mail_receipts_table.c
+            stmt = stmt.where(
+                replies_table.c.prospect_id == unlinked_prospect_id,
+                ~select(m.id).where(m.reply_id == replies_table.c.id).exists(),
+            )
+        if engagement_id is not None:
+            stmt = stmt.where(replies_table.c.engagement_id == engagement_id)
         with self._holder.conn() as c:
-            row = c.execute(
-                select(replies_table).where(replies_table.c.external_message_id == external_message_id)
-            ).first()
+            row = c.execute(stmt).first()
             return _row_to_reply(row) if row else None
 
     # ── Meetings ──────────────────────────────────────────────────────────
 
-    def save_meeting(self, meeting: Meeting) -> None:
-        values = {
+    def matching_prospects(self, engagement_id: str, email: str):
+        """Fetch up to two matches. More than one means attribution is ambiguous."""
+        p = prospects_table.c
+        with self._holder.conn() as c:
+            rows = c.execute(select(prospects_table).where(
+                p.engagement_id == engagement_id, func.lower(func.trim(p.email)) == email.strip().lower(),
+            ).limit(2))
+            return [_row_to_prospect(row) for row in rows]
+
+    def apply_calcom_change(
+        self, *, engagement_id: str, prospect_id: str, uid: str, scheduled_for: datetime, cancel: bool,
+    ) -> Optional[Meeting]:
+        """Only change the booked row with this exact provider identity.
+
+        Legacy rows record the UID as a delimited suffix. Check the full
+        marker so that e.g. UID '17' does not match '170'. Missing identity
+        requires reconciliation rather than guessing from attendee alone.
+        """
+        import secrets
+        if not uid:
+            return None
+        m, p = meetings_table.c, prospects_table.c
+        with self._campaign_write(engagement_id) as (c, _):
+            matches = c.execute(select(meetings_table).where(
+                m.engagement_id == engagement_id, m.prospect_id == prospect_id,
+                m.notes.startswith("Cal.com booking: "), m.notes.endswith(f"(uid={uid})", autoescape=True),
+            ).limit(2)).all()
+            if len(matches) != 1:
+                return None
+            meeting = _row_to_meeting(matches[0])
+            if cancel and meeting.status == "cancelled":
+                return meeting
+            if meeting.status != "booked":
+                return None
+            if not cancel and meeting.scheduled_for == scheduled_for:
+                return meeting
+            if not cancel and c.scalar(select(m.id).where(
+                m.engagement_id == engagement_id, m.prospect_id == prospect_id,
+                m.scheduled_for == scheduled_for, m.id != meeting.id,
+            ).limit(1)):
+                return None
+            values = {"status": "cancelled"} if cancel else {"scheduled_for": scheduled_for}
+            row = c.execute(meetings_table.update().where(m.id == meeting.id, m.status == "booked")
+                            .values(**values).returning(meetings_table)).first()
+            if not row:
+                return None
+            if cancel:
+                other = select(m.id).where(m.prospect_id == prospect_id, m.status.in_(("booked", "qualified")))
+                c.execute(prospects_table.update().where(
+                    p.id == prospect_id, p.status == "booked", ~other.exists(),
+                ).values(status="replied"))
+            kind = EventKind.MEETING_CANCELLED if cancel else EventKind.MEETING_RESCHEDULED
+            c.execute(events_table.insert().values(
+                id="ev_" + secrets.token_hex(10), kind=kind.value, engagement_id=engagement_id,
+                prospect_id=prospect_id, occurred_at=datetime.now(timezone.utc),
+                payload={"meeting_id": meeting.id, "scheduled_for": scheduled_for.isoformat(), "source": "cal.com"},
+            ))
+            return _row_to_meeting(row)
+
+    def claim_booking(self, prospect_id: str, reply_id: str) -> bool:
+        """Serialize Calendar requests before calling the provider, across workers.
+
+        Never expire an ambiguous external write on a timer. A crash after
+        provider acceptance requires checking the provider event before release.
+        """
+        with self._holder.conn() as c:
+            insert = sqlite_insert if c.dialect.name == "sqlite" else pg_insert
+            stmt = insert(booking_claims_table).values(
+                prospect_id=prospect_id, reply_id=reply_id, created_at=datetime.now(timezone.utc),
+            ).on_conflict_do_nothing(index_elements=["prospect_id"])
+            return c.scalar(stmt.returning(booking_claims_table.c.prospect_id)) is not None
+
+    def release_booking(self, prospect_id: str) -> None:
+        with self._holder.conn() as c:
+            c.execute(booking_claims_table.delete().where(booking_claims_table.c.prospect_id == prospect_id))
+
+    def book_meeting_once(self, meeting: Meeting) -> tuple[Meeting, bool]:
+        """Deduplicate a replay in UTC without changing older rows or requiring a destructive migration."""
+        with self._campaign_write(meeting.engagement_id) as (c, _):
+            existing = c.execute(select(meetings_table).where(
+                meetings_table.c.engagement_id == meeting.engagement_id,
+                meetings_table.c.prospect_id == meeting.prospect_id,
+                meetings_table.c.scheduled_for == meeting.scheduled_for,
+            ).order_by(meetings_table.c.booked_at).limit(1)).first()
+            if existing:
+                return _row_to_meeting(existing), False
+            c.execute(meetings_table.insert().values(**self._meeting_values(meeting)))
+            return meeting, True
+
+    @staticmethod
+    def _meeting_values(meeting: Meeting) -> dict[str, Any]:
+        return {
             "id": meeting.id, "engagement_id": meeting.engagement_id,
             "prospect_id": meeting.prospect_id, "reply_id": meeting.reply_id,
             "scheduled_for": meeting.scheduled_for, "status": meeting.status,
             "booked_at": meeting.booked_at, "notes": meeting.notes,
         }
+
+    def save_meeting(self, meeting: Meeting) -> None:
+        values = self._meeting_values(meeting)
         with self._holder.conn() as c:
             existing = c.execute(select(meetings_table.c.id).where(meetings_table.c.id == meeting.id)).first()
             if existing:
@@ -1272,6 +2308,12 @@ class SqliteStore:
         with self._holder.conn() as c:
             row = c.execute(select(meetings_table).where(meetings_table.c.id == meeting_id)).first()
             return _row_to_meeting(row) if row else None
+
+    def meeting_counts(self, engagement_id: str) -> dict[str, int]:
+        stmt = (select(meetings_table.c.status, func.count())
+                .where(meetings_table.c.engagement_id == engagement_id).group_by(meetings_table.c.status))
+        with self._holder.conn() as c:
+            return {status: count for status, count in c.execute(stmt)}
 
     def list_meetings(
         self, engagement_id: str, *, status: Optional[str] = None, limit: int = 100,
@@ -1314,20 +2356,10 @@ class SqliteStore:
         self._ensure_kv_table()
         now = datetime.now(timezone.utc).isoformat()
         with self._holder.engine.begin() as c:
-            existing = c.execute(
-                sa_text("SELECT key FROM autoreach_kv_store WHERE key = :k"),
-                {"k": key},
-            ).first()
-            if existing:
-                c.execute(
-                    sa_text("UPDATE autoreach_kv_store SET value_text = :v, updated_at = :u WHERE key = :k"),
-                    {"k": key, "v": str(value), "u": now},
-                )
-            else:
-                c.execute(
-                    sa_text("INSERT INTO autoreach_kv_store (key, value_text, updated_at) VALUES (:k, :v, :u)"),
-                    {"k": key, "v": str(value), "u": now},
-                )
+            c.execute(sa_text(
+                "INSERT INTO autoreach_kv_store (key, value_text, updated_at) VALUES (:k, :v, :u) "
+                "ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at"
+            ), {"k": key, "v": str(value), "u": now})
 
 
 
@@ -1357,6 +2389,16 @@ class SqliteEventSink:
                 )
             )
 
+    def delivery_events_since(self, since: datetime, mailbox_id: str):
+        delivery_kinds = [EventKind.EMAIL_SENT.value, EventKind.EMAIL_BOUNCED.value, EventKind.EMAIL_SPAM_COMPLAINT.value]
+        mailbox = events_table.c.payload["mailbox_id"].as_string()
+        stmt = select(events_table).where(
+            events_table.c.occurred_at >= since, events_table.c.kind.in_(delivery_kinds),
+            (mailbox == mailbox_id) | mailbox.is_(None),
+        )
+        with self._holder.conn() as c:
+            return [_row_to_event(row) for row in c.execute(stmt)]
+
     def list_recent(
         self,
         *,
@@ -1385,6 +2427,12 @@ class SqliteCostLedger:
     def __init__(self, holder: _EngineHolder) -> None:
         self._holder = holder
 
+    def hold_cost(self, engagement_id: str, key: str, *, estimated_micro_usd: int = 10_000) -> bool:
+        return SqliteStore(self._holder).hold_cost(engagement_id, key, estimated_micro_usd=estimated_micro_usd)
+
+    def release_cost(self, key: str) -> None:
+        SqliteStore(self._holder).release_cost(key)
+
     def debit(self, entry: CostEntry) -> None:
         with self._holder.conn() as c:
             c.execute(
@@ -1394,38 +2442,55 @@ class SqliteCostLedger:
                     job_id=entry.job_id,
                     category=entry.category,
                     amount_cents=entry.amount_cents,
-                    metadata_json=dict(entry.metadata),
+                    metadata_json=dict(entry.metadata or {}),
                     occurred_at=entry.occurred_at,
                 )
             )
 
-    def total_spent_cents(
-        self,
-        engagement_id: str,
-        *,
-        category: Optional[str] = None,
-    ) -> int:
-        from sqlalchemy import func
+            c.execute(cost_holds_table.delete().where(cost_holds_table.c.key == entry.id))
 
-        stmt = select(func.coalesce(func.sum(cost_entries_table.c.amount_cents), 0)).where(
-            cost_entries_table.c.engagement_id == engagement_id
+    def cost_by_category(self, engagement_id: str) -> dict[str, int]:
+        stmt = select(cost_entries_table.c.category, func.sum(_entry_micro_usd())).where(
+            cost_entries_table.c.engagement_id == engagement_id,
+        ).group_by(cost_entries_table.c.category)
+        with self._holder.conn() as c:
+            measured = {category: int(total) for category, total in c.execute(stmt)}
+        # Allocate the fractional cent(s) to the largest remainders so category
+        # amounts reconcile to the statement rather than rounding every call up.
+        cents = {k: v // 10_000 for k, v in measured.items()}
+        delta = _cents(sum(measured.values())) - sum(cents.values())
+        for k in sorted(measured, key=lambda key: (-(measured[key] % 10_000), key))[:delta]:
+            cents[k] += 1
+        return cents
+
+    def total_micro_usd(self, engagement_id: str, *, category: Optional[str] = None,
+                        since: Optional[datetime] = None) -> int:
+        stmt = select(func.coalesce(func.sum(_entry_micro_usd()), 0)).where(
+            cost_entries_table.c.engagement_id == engagement_id,
         )
         if category is not None:
             stmt = stmt.where(cost_entries_table.c.category == category)
+        if since is not None:
+            stmt = stmt.where(cost_entries_table.c.occurred_at >= since)
         with self._holder.conn() as c:
-            return int(c.execute(stmt).scalar_one())
+            return int(c.scalar(stmt))
+
+    def total_spent_cents(self, engagement_id: str, *, category: Optional[str] = None) -> int:
+        return _cents(self.total_micro_usd(engagement_id, category=category))
+
+    def monthly_spent_cents(self, engagement_id: str) -> int:
+        start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return _cents(self.total_micro_usd(engagement_id, since=start))
 
     def remaining_budget_cents(self, engagement_id: str) -> Optional[int]:
         with self._holder.conn() as c:
-            row = c.execute(
-                select(engagements_table.c.monthly_budget_cents).where(
-                    engagements_table.c.id == engagement_id
-                )
-            ).first()
-            if row is None or row.monthly_budget_cents is None:
+            budget = c.scalar(select(engagements_table.c.monthly_budget_cents).where(
+                engagements_table.c.id == engagement_id,
+            ))
+            if budget is None:
                 return None
-            spent = self.total_spent_cents(engagement_id)
-            return max(0, row.monthly_budget_cents - spent)
+            used = SqliteStore._budget_used_micro_usd(c, engagement_id, datetime.now(timezone.utc))
+        return max(0, budget - _cents(used))
 
     def list_recent(
         self,

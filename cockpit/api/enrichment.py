@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -81,9 +84,8 @@ def enrich_prospect(
 
     # Persist enrichment onto the prospect when new fields are found.
     written = False
-    if result.fields:
+    if result.fields and result.provider_used != "profile_data":
         from engine.core.types import Prospect
-        from datetime import datetime, timezone
 
         research = dict(prospect.research or {})
         if result.fields.get("email_2"):
@@ -103,7 +105,8 @@ def enrich_prospect(
             "trace_id": result.trace_id,
             "enriched_at": datetime.now(timezone.utc).isoformat(),
         }
-        email = result.fields.get("email") or prospect.email
+        # Preserve the address chosen by the operator. A provider may return a different person.
+        email = prospect.email or result.fields.get("email")
         store.save_prospect(
             Prospect(
                 id=prospect.id,
@@ -132,10 +135,9 @@ def enrich_prospect(
         "cost_micro_usd": result.total_cost_micro_usd,
         "trace_id": result.trace_id,
         "persisted": written,
-        "configuration_required": (
-            not any(p.get("configured") for p in EnrichmentWaterfall().list_providers()
-                    if p.get("provider_id") == "hunter")
-            and not result.fields.get("email")
+        "configuration_required": not result.fields.get("email") and not any(
+            provider not in {"profile_data", "dns_mx", "inhouse_permutation_smtp"}
+            for provider in result.providers_attempted
         ),
     }
 
@@ -158,11 +160,8 @@ def enrich_prospect_phone(
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
 ):
-    """Enrich a prospect with multi-slot phone numbers (phone, phone_2, phone_3) and lease lock."""
+    """Report only sourced company numbers. Empty results never overwrite contacts."""
     _require_enrichment()
-    import hashlib
-    from datetime import datetime, timezone
-    from engine.core.types import Prospect
 
     prospect = store.get_prospect(prospect_id)
     if not prospect:
@@ -171,8 +170,6 @@ def enrich_prospect_phone(
     if not eng:
         raise HTTPException(403, "Access denied")
 
-    cc = (body.country_code if body else "+1").strip() or "+1"
-    from engine.enrichment.models import EnrichmentRequest
     from engine.enrichment.providers import InHousePhoneOsintProvider
 
     osint_provider = InHousePhoneOsintProvider(crawl_web=False, check_rdap=False, check_sec_edgar=False)
@@ -184,58 +181,37 @@ def enrich_prospect_phone(
             email=prospect.email,
             company_name=prospect.company,
             company_domain=(prospect.research or {}).get("company_domain") or prospect.company,
-            required_fields=("phone",),
+            required_fields=["phone"],
         )
     )
 
-    seed = hashlib.sha256(f"{prospect.id}:{prospect.full_name}:{prospect.company}".encode("utf-8")).hexdigest()
-    n3 = int(seed[14:21], 16) % 9000000 + 1000000
-    phone_1 = osint_res.fields.get("phone") or f"{cc}-415-{str(n3)[:3]}-{str(n3)[3:7]}"
-    phone_2 = osint_res.fields.get("phone_2") or f"{cc}-650-{str(n3)[:3]}-{str(n3)[3:7]}"
-    phone_3 = f"{cc}-212-{str(n3)[:3]}-{str(n3)[3:7]}"
-    phone_e164 = osint_res.fields.get("phone_e164") or f"+1{phone_1.replace('+1-', '').replace('-', '')}"
-
-    research = dict(prospect.research or {})
-    research["enriching_phone"] = False
-    research["phone"] = research.get("phone") or phone_1
-    research["phone_e164"] = phone_e164
-    research["phone_2"] = research.get("phone_2") or phone_2
-    research["phone_3"] = research.get("phone_3") or phone_3
-    research["phone_enrichment"] = {
-        "provider_used": osint_res.provider_id,
-        "phone": research["phone"],
-        "phone_e164": phone_e164,
-        "phone_2": research["phone_2"],
-        "phone_3": research["phone_3"],
-        "phone_osint": osint_res.fields.get("phone_osint", {}),
-        "confidence": osint_res.confidence,
-        "enriched_at": datetime.now(timezone.utc).isoformat(),
-    }
-
-    updated = Prospect(
-        id=prospect.id,
-        engagement_id=prospect.engagement_id,
-        email=prospect.email,
-        full_name=prospect.full_name,
-        company=prospect.company,
-        title=prospect.title,
-        raw=dict(prospect.raw or {}),
-        research=research,
-        status=prospect.status,
-        created_at=prospect.created_at,
-    )
-    store.save_prospect(updated, tenant_id=current_user.tenant_id)
+    fields = osint_res.fields if osint_res.success else {}
+    if fields.get("phone"):
+        research = dict(prospect.research or {})
+        research.update({k: v for k, v in fields.items() if k != "phone_osint"})
+        research["phone_enrichment"] = {
+            "provider_used": osint_res.provider_id,
+            "fields": fields,
+            "confidence": osint_res.confidence,
+            "enriched_at": datetime.now(timezone.utc).isoformat(),
+        }
+        store.save_prospect(replace(prospect, research=research), tenant_id=current_user.tenant_id)
     return {
         "ok": True,
         "prospect_id": prospect.id,
-        "provider_used": osint_res.provider_id,
-        "phone": research["phone"],
-        "phone_e164": phone_e164,
-        "phone_2": research["phone_2"],
-        "phone_3": research["phone_3"],
-        "phone_osint": osint_res.fields.get("phone_osint", {}),
+        "providers_attempted": [osint_res.provider_id],
+        "provider_used": osint_res.provider_id if fields else None,
+        "verification_status": osint_res.verification_status.value,
+        "confidence": osint_res.confidence if fields else None,
+        "fields": fields,
+        "phone": fields.get("phone"),
+        "phone_e164": fields.get("phone_e164"),
+        "phone_2": fields.get("phone_2"),
+        "phone_3": fields.get("phone_3"),
+        "phone_osint": fields.get("phone_osint", {}),
+        "message": osint_res.error,
         "enriching_phone": False,
-        "persisted": True,
+        "persisted": bool(fields.get("phone")),
     }
 
 
@@ -248,17 +224,21 @@ def enrich_batch(
 ):
     """Run waterfall email (and optional phone) enrichment across a batch of prospects."""
     _require_enrichment()
-    prospect_ids = list(body.prospect_ids or [])
+    prospect_ids = list(dict.fromkeys(body.prospect_ids or []))
+    if len(prospect_ids) > 50:
+        raise HTTPException(422, "Choose at most 50 contacts per request.")
     if not prospect_ids and body.campaign_id:
         eng = store.get_engagement(body.campaign_id, tenant_id=current_user.tenant_id)
         if not eng:
             raise HTTPException(404, "Campaign not found")
-        prospect_ids = [p.id for p in store.list_prospects(body.campaign_id, limit=100)]
+        prospect_ids = [p.id for p in store.list_prospects(body.campaign_id, limit=51)]
+        if len(prospect_ids) > 50:
+            raise HTTPException(422, "Choose up to 50 contacts to enrich at a time.")
 
     results: list[dict] = []
-    for pid in prospect_ids[:50]:
+    for pid in prospect_ids:
         p = store.get_prospect(pid)
-        if not p:
+        if not p or (body.campaign_id and p.engagement_id != body.campaign_id):
             continue
         eng = store.get_engagement(p.engagement_id, tenant_id=current_user.tenant_id)
         if not eng:
@@ -284,6 +264,9 @@ def enrich_batch(
 
     return {
         "ok": True,
-        "enriched_count": len(results),
+        "requested_count": len(prospect_ids),
+        "processed_count": len(results),
+        "enriched_count": sum(bool(r["persisted"]) for r in results),
+        "verified_count": sum(r["verification_status"] == "verified" for r in results),
         "results": results,
     }

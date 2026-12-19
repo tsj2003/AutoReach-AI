@@ -40,84 +40,28 @@ async function refreshAccessToken() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ refresh_token: refresh }),
   });
-  if (!res.ok) return false;
+  if (res.status === 401 || res.status === 403) return false;
+  if (!res.ok) throw new Error("Couldn’t refresh your session. Please try again.");
   const data = await res.json();
   setTokens(data);
   return true;
 }
 
-function agentDebugLog(location, message, data, hypothesisId) {
-  // #region agent log
-  fetch("http://127.0.0.1:7688/ingest/968f745b-4f83-4399-8b43-fe5af1c0f06e", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "6c4129" },
-    body: JSON.stringify({
-      sessionId: "6c4129",
-      runId: "post-fix",
-      hypothesisId,
-      location,
-      message,
-      data,
-      timestamp: Date.now(),
-    }),
-  }).catch(() => {});
-  // #endregion
-}
+// Several workspace panels may ask for a fresh access token simultaneously.
+let refreshing;
 
-function debugHypothesisForPath(path) {
-  if (path.includes("discover-people")) return "E";
-  if (path.includes("approve-job")) return "D";
-  if (path.includes("/mailboxes")) return "A";
-  return "A";
-}
-
-function shouldDebugPath(path) {
-  return (
-    path.includes("/mailboxes") ||
-    path.includes("approve-job") ||
-    path.includes("discover-people")
-  );
-}
-
-function sanitizeDebugBody(path, body) {
-  if (!body || typeof body !== "object") return { type: typeof body };
-  if (Array.isArray(body) && path.includes("/mailboxes")) {
-    return body.map((m) => ({
-      id: m.id,
-      status: m.status,
-      last_error: String(m.last_error || "").slice(0, 160),
-      emails_sent_today: m.emails_sent_today,
-      max_emails_per_day: m.max_emails_per_day,
-      has_refresh_token: m.has_refresh_token,
-      has_access_token: m.has_access_token,
-    }));
+function errorDetail(body, fallback) {
+  const detail = body?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map((e) => e.msg).filter(Boolean).join(". ") || fallback;
+  if (Array.isArray(detail?.items)) {
+    return detail.items.filter((item) => !item.passed).map((item) => item.detail).join(" ") || fallback;
   }
-  if (path.includes("approve-job")) {
-    return {
-      ok: body.ok,
-      sent: body.sent,
-      state: body.state,
-      error: body.error,
-      mailbox_id: body.mailbox_id,
-      debug: body.debug,
-    };
-  }
-  if (path.includes("discover-people")) {
-    const discovery = body.people_discovery || body.discovery?.people_discovery || body.discovery || {};
-    return {
-      keys: Object.keys(body),
-      status: discovery.status,
-      count: discovery.count || body.added || body.count,
-      message: String(discovery.message || body.message || "").slice(0, 160),
-    };
-  }
-  if (path.includes("connect/start")) {
-    return { has_authorization_url: Boolean(body.authorization_url || body.auth_url) };
-  }
-  return { keys: Object.keys(body) };
+  return detail?.message || body?.message || fallback;
 }
 
 export async function apiFetch(path, options = {}, retry = true) {
+  const { asFile, ...requestOptions } = options;
   const headers = { ...(options.headers || {}) };
   if (!(options.body instanceof FormData)) {
     headers["Content-Type"] = headers["Content-Type"] || "application/json";
@@ -125,10 +69,12 @@ export async function apiFetch(path, options = {}, retry = true) {
   const token = getAccessToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { ...requestOptions, headers });
 
-  if (res.status === 401 && retry) {
-    const refreshed = await refreshAccessToken();
+  if (res.status === 401 && retry && token && !path.startsWith("/api/auth/refresh")) {
+    if (getAccessToken() !== token && getAccessToken()) return apiFetch(path, options, false);
+    refreshing ??= refreshAccessToken().finally(() => { refreshing = null; });
+    const refreshed = await refreshing;
     if (refreshed) return apiFetch(path, options, false);
     clearTokens();
     window.location.href = "/app/login";
@@ -139,20 +85,21 @@ export async function apiFetch(path, options = {}, retry = true) {
     let detail = `Request failed (${res.status})`;
     try {
       const body = await res.json();
-      detail = body.detail || JSON.stringify(body);
-      if (shouldDebugPath(path)) {
-        agentDebugLog("client.js:apiFetch", "api error", { path, status: res.status, detail: String(detail).slice(0, 180) }, debugHypothesisForPath(path));
-      }
+      detail = errorDetail(body, detail);
     } catch (_) {}
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const error = new Error(detail);
+    error.status = res.status;
+    throw error;
   }
 
-  if (res.status === 204) return null;
-  const data = await res.json();
-  if (shouldDebugPath(path)) {
-    agentDebugLog("client.js:apiFetch", "api ok", { path, status: res.status, body: sanitizeDebugBody(path, data) }, debugHypothesisForPath(path));
+  if (asFile) {
+    if (!res.headers.get("content-type")?.includes("application/json")) {
+      throw new Error("No campaign file was returned. Try the export again.");
+    }
+    return res.blob();
   }
-  return data;
+  if (res.status === 204) return null;
+  return res.json();
 }
 
 // Convenience helpers
@@ -160,6 +107,7 @@ export const api = {
   get: (p, options = {}) => apiFetch(p, options),
   post: (p, body) => apiFetch(p, { method: "POST", body: JSON.stringify(body) }),
   patch: (p, body) => apiFetch(p, { method: "PATCH", body: JSON.stringify(body) }),
+  download: (p) => apiFetch(p, { asFile: true }),
   del: (p) => apiFetch(p, { method: "DELETE" }),
   upload: (p, formData) => apiFetch(p, { method: "POST", body: formData }),
 };

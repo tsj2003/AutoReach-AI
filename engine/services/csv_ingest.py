@@ -11,7 +11,7 @@ The service:
       adapter's job)
     * deduplicates within the upload
     * skips emails that already exist in the engagement
-    * stores the original row in `prospect.raw` so we keep all data
+    * retains custom merge columns and excludes internal workflow fields
 
 Returns a small report so the cockpit can show "loaded 187, skipped 13."
 """
@@ -22,11 +22,17 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
-from typing import IO, Iterable
+from typing import IO, Optional
 
 from engine.services.operations import OperationsService
 
 EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
+
+
+_INTERNAL_FIELDS = frozenset({
+    "gcal_event_id", "meeting_id", "meeting_booked_at", "meeting_start_iso", "meeting_end_iso",
+    "gcal_html_link", "meet_link", "next_send_after", "status", "email_verification", "bounced",
+})
 
 
 def _is_email(s: str) -> bool:
@@ -47,7 +53,7 @@ class CsvIngestService:
     def __init__(self, ops: OperationsService) -> None:
         self._ops = ops
 
-    def ingest(self, *, engagement_id: str, file_obj: IO[str]) -> CsvIngestResult:
+    def ingest(self, *, engagement_id: str, file_obj: IO[str], max_total: Optional[int] = None) -> CsvIngestResult:
         """
         Stream-parse a CSV from `file_obj` and add prospects to the engagement.
 
@@ -78,12 +84,7 @@ class CsvIngestService:
         title_col = normalized.get("title")
 
         seen_in_upload: set[str] = set()
-        existing_emails: set[str] = {
-            (p.email or "").strip().lower()
-            for p in self._ops.list_prospects(engagement_id, limit=10_000)
-            if p.email
-        }
-
+        rows = []
         for row in reader:
             result.total_rows += 1
             email_raw = (row.get(email_col) or "").strip()
@@ -95,9 +96,6 @@ class CsvIngestService:
                 result.skipped_duplicates += 1
                 continue
             seen_in_upload.add(email)
-            if email in existing_emails:
-                result.skipped_existing += 1
-                continue
 
             full_name = (row.get(name_col) if name_col else None) or None
             if full_name and last_name_col:
@@ -107,18 +105,20 @@ class CsvIngestService:
             company = (row.get(company_col) if company_col else None) or None
             title = (row.get(title_col) if title_col else None) or None
 
-            self._ops.add_prospect(
-                engagement_id=engagement_id,
+            rows.append(dict(
                 email=email,
                 full_name=full_name,
                 company=company,
                 title=title,
-                raw={k: v for k, v in row.items() if v is not None},
-            )
-            result.loaded += 1
+                raw={k: v for k, v in row.items()
+                     if k and v is not None and k.strip().lower() not in _INTERNAL_FIELDS},
+            ))
+
+        result.loaded = self._ops.import_prospects(engagement_id, rows, max_total=max_total)
+        result.skipped_existing = len(rows) - result.loaded
 
         return result
 
-    def ingest_text(self, *, engagement_id: str, text: str) -> CsvIngestResult:
+    def ingest_text(self, *, engagement_id: str, text: str, max_total: Optional[int] = None) -> CsvIngestResult:
         """Convenience for tests: ingest a CSV string directly."""
-        return self.ingest(engagement_id=engagement_id, file_obj=io.StringIO(text))
+        return self.ingest(engagement_id=engagement_id, file_obj=io.StringIO(text), max_total=max_total)

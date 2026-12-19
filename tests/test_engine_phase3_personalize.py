@@ -288,7 +288,11 @@ def test_agent_with_gemini_personalizes_payload(storage):
         assert "company" in used
 
     # LLM cost was debited (one debit per planned job).
-    assert ledger.total_spent_cents(eng.id, category="llm") >= 2
+    charges = list(ledger.list_recent(eng.id))
+    assert len(charges) == 2
+    assert ledger.total_micro_usd(eng.id, category="llm") == sum(
+        c.metadata["cost_micro_usd"] for c in charges
+    ) > 0
     # Two calls to Gemini (one per prospect).
     assert len(fake_gemini.calls) == 2
 

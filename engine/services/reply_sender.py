@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
-import secrets
+import re
 from typing import Callable, Optional
 
 from engine.adapters.db_token_store import DbTokenStore
 from engine.adapters.email_gmail_real import RealGmailSendAdapter
 from engine.core.state import JobState
-from engine.core.types import Event, EventKind, Job, JobKind, Reply
+from engine.core.types import Job, JobKind, Reply
 from engine.runtime.contexts import DefaultAdapterContext
 
 logger = logging.getLogger(__name__)
@@ -38,20 +38,37 @@ class ReplySender:
         existing = self._store.get_job(job_id)
         if existing is not None and existing.state == JobState.SUCCEEDED.value:
             logger.info("reply send skipped: job already succeeded reply=%s", reply.id)
-            return True
-
+            return existing.result.get("sent") is True and not existing.result.get("dry_run")
+        if existing and (existing.state != JobState.FAILED.value or existing.result.get("delivery_unknown")):
+            return False
+        if not body.strip():
+            return False
+        if reply.status not in {"pending", "approved"} or reply.classification in {
+            "do_not_contact", "unsubscribe", "out_of_office", "auto", "not_interested",
+        }:
+            return False
         prospect = self._store.get_prospect(reply.prospect_id)
         if prospect is None or not prospect.email:
             logger.warning("reply send skipped: no prospect email reply=%s", reply.id)
             return False
 
-        mailboxes = list(self._store.list_mailboxes(tenant_id, status="active"))
-        if not mailboxes:
-            logger.warning("reply send skipped: no active mailbox tenant=%s", tenant_id)
+        if prospect.status in {"unsubscribed", "bounced", "dead"} or self._store.address_suppressed(
+            reply.engagement_id, prospect.email
+        ):
+            return False
+        origin = self._store.reply_origin(reply.id) or {}
+        mailboxes = [mb for mb in self._store.list_mailboxes(tenant_id, status="active")
+                     if getattr(mb, "provider", "gmail") == "gmail"]
+        if origin.get("mailbox_id"):
+            mailboxes = [mb for mb in mailboxes if mb.id == origin["mailbox_id"]]
+        # Do not send an older inbound reply from an arbitrary mailbox.
+        if len(mailboxes) != 1 or (reply.external_message_id and not origin):
             return False
         mailbox = mailboxes[0]
-
-        thread_id = self._latest_thread_id(reply.prospect_id)
+        thread_id = origin.get("thread_id")
+        reference = (origin.get("rfc_message_id") or "").strip()
+        if thread_id and (not origin.get("subject") or not re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", reference)):
+            return False
         dry_run = os.getenv("AUTOREACH_GMAIL_DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
 
         adapter = RealGmailSendAdapter(
@@ -59,7 +76,7 @@ class ReplySender:
             token_store=DbTokenStore(store=self._store, mailbox_id=mailbox.id),
             dry_run=dry_run,
         )
-        subject = self._reply_subject(reply)
+        subject = origin.get("subject") or self._reply_subject(reply)
         job = Job(
             id=job_id,
             engagement_id=reply.engagement_id,
@@ -70,46 +87,47 @@ class ReplySender:
                 "subject": subject,
                 "body_text": body,
                 "thread_id": thread_id,
+                "mailbox_id": mailbox.id,
+                "in_reply_to": reference or None,
                 "prospect_id": reply.prospect_id,
                 "reply_id": reply.id,
             },
             prospect_id=reply.prospect_id,
             state=JobState.RUNNING.value,
         )
-        self._store.save_job(job)
+        if existing:
+            job.updated_at = existing.updated_at
+            job.created_at = existing.created_at
+            if not self._store.update_job_if_current(job, previous=JobState.FAILED.value):
+                return False
+        elif not self._store.create_job_once(job):
+            return False
+        latest = self._store.get_reply(reply.id)
+        if not latest or latest.status not in {"pending", "approved"}:
+            job.state = JobState.FAILED.value
+            job.last_error = "Reply is no longer pending."
+            self._store.update_job_if_current(job, previous=JobState.RUNNING.value)
+            return False
         context = DefaultAdapterContext(self._store, self._events, self._ledger)
         try:
             result = adapter.execute(job, context=context)
         except Exception:
             logger.exception("reply send failed reply=%s", reply.id)
-            job.state = JobState.FAILED.value
-            job.last_error = "adapter_exception"
-            self._store.save_job(job)
+            self._store.mark_delivery_unknown(job)
             return False
-        if not result.succeeded:
+        job.result = dict(result.output or {})
+        sent = result.succeeded and job.result.get("sent") is True and not job.result.get("dry_run")
+        if job.result.get("delivery_unknown"):
+            self._store.mark_delivery_unknown(job)
+            return False
+        if not sent:
             job.state = JobState.FAILED.value
-            job.last_error = (result.error or "send_failed")[:500]
-            self._store.save_job(job)
+            job.last_error = "preview_only" if job.result.get("dry_run") else (result.error or "send_failed")[:500]
+            self._store.update_job_if_current(job, previous=JobState.RUNNING.value)
             return False
         job.state = JobState.SUCCEEDED.value
-        job.result = dict(result.output or {})
-        self._store.save_job(job)
-        self._events.emit(Event(
-            id=f"ev_{secrets.token_hex(6)}",
-            kind=EventKind.REPLY_SENT,
-            engagement_id=reply.engagement_id,
-            prospect_id=reply.prospect_id,
-            payload={"reply_id": reply.id, "via": "inbox_approve", "mailbox_id": mailbox.id},
-        ))
-        return True
-
-    def _latest_thread_id(self, prospect_id: str) -> Optional[str]:
-        for ev in self._events.list_recent(limit=500):
-            if ev.prospect_id == prospect_id and ev.kind == EventKind.EMAIL_SENT:
-                tid = ev.payload.get("gmail_thread_id")
-                if tid:
-                    return tid
-        return None
+        # The operation that transitions the reply to sent emits the one reply.sent event.
+        return self._store.update_job_if_current(job, previous=JobState.RUNNING.value)
 
     @staticmethod
     def _reply_subject(reply: Reply) -> str:

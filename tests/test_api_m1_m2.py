@@ -375,9 +375,8 @@ def test_contacts_upload_invalid_csv(auth_client):
     bad_csv = b"name,company\nAlice,Acme\n"
     r = client.post("/api/contacts/upload", params={"campaign_id": cid},
                     files={"file": ("p.csv", bad_csv, "text/csv")}, headers=h)
-    assert r.status_code == 200
-    assert r.json()["loaded"] == 0
-    assert r.json()["errors"]
+    assert r.status_code == 422
+    assert "email" in r.json()["detail"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────

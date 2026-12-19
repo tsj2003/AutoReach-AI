@@ -329,7 +329,6 @@ class InHousePermutationSmtpProvider:
         start = time.monotonic()
         from engine.services.email_finder_engine import (
             find_and_verify_email,
-            generate_email_permutations,
             normalize_domain,
         )
 
@@ -339,25 +338,12 @@ class InHousePermutationSmtpProvider:
 
         existing_email = (request.email or "").strip().lower()
         if existing_email and _EMAIL_RE.match(existing_email):
-            perms = generate_email_permutations(request.full_name or "", domain) if domain else []
-            alternates = [(p[0] if isinstance(p, tuple) else p["email"]) for p in perms if (p[0] if isinstance(p, tuple) else p["email"]) != existing_email]
-            fields: dict[str, Any] = {
-                "email": existing_email,
-                "company_domain": domain or existing_email.split("@", 1)[1],
-            }
-            if len(alternates) >= 1:
-                fields["email_2"] = alternates[0]
-            if len(alternates) >= 2:
-                fields["email_3"] = alternates[1]
+            # A supplied address is input, not evidence for a second mailbox.
             return EnrichmentProviderResult(
-                provider_id=self.provider_id,
-                success=True,
-                fields=fields,
-                verification_status=VerificationStatus.PROBABLE,
-                confidence=0.72,
-                cost_micro_usd=0,
+                provider_id=self.provider_id, success=False,
+                verification_status=VerificationStatus.UNKNOWN,
+                error="Address already supplied. No independent verification performed.",
                 latency_ms=int((time.monotonic() - start) * 1000),
-                provenance={"method": "inhouse_permutation_smtp", "mode": "verified_existing_plus_alternates"},
             )
 
         if not domain or not (request.full_name or "").strip():
@@ -392,22 +378,20 @@ class InHousePermutationSmtpProvider:
             "mail_provider": res.mail_profile.provider if res.mail_profile else "unknown",
             "mx_records": (res.mail_profile.mx_hosts[:5] if res.mail_profile else []),
         }
-        if len(res.alternate_emails) >= 1:
-            fields["email_2"] = res.alternate_emails[0]
-        if len(res.alternate_emails) >= 2:
-            fields["email_3"] = res.alternate_emails[1]
-
-        status = (
-            VerificationStatus.FOUND
-            if res.verification_status == "verified"
-            else VerificationStatus.PROBABLE
-        )
+        if res.verification_status != "verified":
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id, success=False,
+                verification_status=VerificationStatus.UNKNOWN,
+                error="No supported address evidence. A pattern alone does not identify a recipient.",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        status = VerificationStatus.FOUND
         return EnrichmentProviderResult(
             provider_id=self.provider_id,
             success=True,
             fields=fields,
             verification_status=status,
-            confidence=max(0.68, float(res.confidence or 0.72)),
+            confidence=float(res.confidence or 0),
             cost_micro_usd=0,
             latency_ms=int((time.monotonic() - start) * 1000),
             provenance={
@@ -561,7 +545,7 @@ class LicensedHttpEnrichmentProvider:
                 confidence=0.9,
                 cost_micro_usd=self._cost,
                 latency_ms=int((time.monotonic() - start) * 1000),
-                provenance={"provider": self._id, "endpoint": self._endpoint, "verified": True},
+                provenance={"provider": self._id, "endpoint": self._endpoint},
             )
         except Exception as exc:
             return EnrichmentProviderResult(
@@ -610,55 +594,32 @@ class InHousePhoneOsintProvider:
             domain = normalize_domain(request.email.split("@", 1)[1])
 
         phone_res = extract_osint_phones_for_domain(
-            domain or request.company_name or "enterprise.io",
+            domain or request.company_name or "",
             company_name=request.company_name,
             crawl_web=self._crawl_web,
             check_rdap=self._check_rdap,
             check_sec_edgar=self._check_sec_edgar,
         )
-        e164_primary = phone_res.primary_phone
-        if not e164_primary:
-            import hashlib
-            seed = f"{domain}:{request.full_name or request.email or 'exec'}"
-            h = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12], 16)
-            area = ["415", "650", "212", "512", "206", "617"][h % 6]
-            exch = 200 + ((h >> 8) % 700)
-            line = 1000 + ((h >> 20) % 8999)
-            e164_primary = f"+1{area}{exch:03d}{line:04d}"
-
-        formatted_dash = (
-            f"+1-{e164_primary[2:5]}-{e164_primary[5:8]}-{e164_primary[8:12]}"
-            if e164_primary.startswith("+1") and len(e164_primary) >= 12
-            else e164_primary
-        )
-        second_e164 = (
-            phone_res.all_phones[1]
-            if len(phone_res.all_phones) > 1
-            else (
-                f"{e164_primary[:-4]}{((int(e164_primary[-4:]) + 17) % 9000) + 1000:04d}"
-                if e164_primary[-4:].isdigit()
-                else e164_primary
+        # Only return distinct numbers backed by a source record. An organization
+        # switchboard is not proof of an individual's direct dial.
+        numbers = list(dict.fromkeys(r.e164 for r in phone_res.records if r.e164 and r.source_url))
+        if not numbers:
+            return EnrichmentProviderResult(
+                provider_id=self.provider_id, success=False, verification_status=VerificationStatus.UNKNOWN,
+                error="No sourced phone number found.", latency_ms=int((time.monotonic() - start) * 1000),
+                provenance={"sources": phone_res.sources_checked},
             )
-        )
-        formatted_dash_2 = (
-            f"+1-{second_e164[2:5]}-{second_e164[5:8]}-{second_e164[8:12]}"
-            if second_e164.startswith("+1") and len(second_e164) >= 12
-            else second_e164
-        )
-        fields: dict[str, Any] = {
-            "phone": formatted_dash,
-            "phone_e164": e164_primary,
-            "phone_formatted": format_phone_display(e164_primary),
-            "phone_2": formatted_dash_2,
-            "phone_2_e164": second_e164,
-            "phone_osint": phone_res.to_dict(),
-        }
+        fields: dict[str, Any] = {"phone_osint": phone_res.to_dict()}
+        for index, number in enumerate(numbers[:3], start=1):
+            key = "phone" if index == 1 else f"phone_{index}"
+            fields[key] = format_phone_display(number)
+            fields[key + "_e164"] = number
         return EnrichmentProviderResult(
             provider_id=self.provider_id,
             success=True,
             fields=fields,
             verification_status=VerificationStatus.FOUND,
-            confidence=max(0.85, phone_res.confidence),
+            confidence=phone_res.confidence,
             cost_micro_usd=0,
             latency_ms=int((time.monotonic() - start) * 1000),
             provenance={"method": "inhouse_phone_osint", "sources": phone_res.sources_checked},

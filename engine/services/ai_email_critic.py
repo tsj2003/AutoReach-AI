@@ -48,10 +48,7 @@ def openai_email_critic(
     """Return LLM-identified risk issues. Never raises — returns [] on any problem."""
     key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
     azure_key = os.getenv("AZURE_API_KEY", "").strip() or os.getenv("AZURE_OPENAI_API_KEY", "").strip()
-    azure_endpoint = os.getenv(
-        "AZURE_OPENAI_ENDPOINT",
-        "https://tarandeepjuneja11-9093-resource.openai.azure.com",
-    ).strip().rstrip("/")
+    azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip().rstrip("/")
     azure_deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", _DEFAULT_MODEL).strip() or _DEFAULT_MODEL
     azure_api_version = os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21").strip() or "2024-10-21"
 

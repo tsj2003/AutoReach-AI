@@ -1,236 +1,87 @@
-import React, { useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { api } from "../api/client.js";
-import { useAuth } from "../contexts/AuthContext.jsx";
-import OnboardingWizard from "../components/OnboardingWizard.jsx";
-import {
-  CornerBrackets,
-  PulseDot,
-  HeaderTag,
-  GradientPill,
-} from "../components/gojiberry/index.js";
-
-function money(cents) {
-  return `$${((cents || 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
-}
+import { Link, Navigate, useSearchParams } from "react-router-dom";
+import { money } from "../api/campaign.js";
+import useResource from "../api/useResource.js";
 
 export default function Dashboard() {
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const { user } = useAuth();
-  const [data, setData] = useState(null);
-  const [usage, setUsage] = useState(null);
-  const [mailboxes, setMailboxes] = useState(null);
-  const [err, setErr] = useState("");
-  const [showWizard, setShowWizard] = useState(false);
+  const [params] = useSearchParams();
+  const summary = useResource("/api/analytics/dashboard");
+  const mail = useResource("/api/mailboxes");
+  const usage = useResource("/api/billing/usage");
+  const site = params.get("onboarding_website");
+  if (site) return <Navigate to={`/explore?website=${encodeURIComponent(site)}`} replace />;
 
-  const dismissKey = user ? `autoreach_onboarded_${user.tenant_id}` : null;
-
-  function load() {
-    api.get("/api/billing/usage").then(setUsage).catch(() => setUsage(null));
-    api.get("/api/mailboxes").then((d) => setMailboxes(Array.isArray(d) ? d : d?.mailboxes || [])).catch(() => setMailboxes([]));
-
-    return api
-      .get("/api/analytics/dashboard")
-      .then((d) => {
-        setData(d);
-        return d;
-      })
-      .catch((e) => setErr(e.message));
-  }
-
-  useEffect(() => {
-    const queuedSite = searchParams.get("onboarding_website");
-    if (queuedSite) {
-      navigate(`/explore?website=${encodeURIComponent(queuedSite)}`, { replace: true });
-      return;
-    }
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dismissKey, searchParams]);
-
-  function finishWizard(created) {
-    if (dismissKey) localStorage.setItem(dismissKey, "1");
-    setShowWizard(false);
-    if (created?.id) {
-      navigate(`/campaigns/${created.id}/contacts`);
-      return;
-    }
-    setData(null);
-    load();
-  }
-
-  function skipWizard() {
-    if (dismissKey) localStorage.setItem(dismissKey, "1");
-    setShowWizard(false);
-  }
-
-  if (err) return <div className="error">{err}</div>;
-  if (!data) return <div className="muted">Loading…</div>;
-
-  const t = data.totals || {};
-  const cards = [
-    { label: "Campaigns", value: t.campaigns ?? 0 },
-    { label: "Active", value: t.active_campaigns ?? 0 },
-    { label: "Booked", value: t.total_booked ?? 0 },
-    { label: "Qualified", value: t.total_qualified ?? 0 },
-    { label: "Revenue", value: money(t.total_revenue_cents) },
-    { label: "Cost", value: money(t.total_cost_cents) },
-    { label: "Margin", value: money(t.total_margin_cents) },
+  const totals = summary.data?.totals;
+  const history = summary.data?.campaigns || [];
+  const limits = usage.data?.usage;
+  const current = history.filter((c) => c.status !== "cancelled");
+  const cancelled = history.filter((c) => c.status === "cancelled");
+  const ready = mail.data?.filter((m) => m.ready_for_campaign).length;
+  const atLimit = limits && limits.campaigns >= limits.campaigns_limit;
+  const cards = totals && [
+    ["Meetings booked", totals.total_booked],
+    ["Qualified", totals.total_qualified],
+    ["Qualified value", money(totals.total_revenue_cents)],
+    ["Estimated cost", money(totals.total_cost_cents)],
   ];
 
-  const campaignCount = (data.campaigns || []).length;
-  const mailboxCount = Array.isArray(mailboxes) ? mailboxes.length : 0;
-  const atCampaignCap =
-    usage && usage.usage && usage.usage.campaigns >= usage.usage.campaigns_limit;
-
-  const nextSteps = [];
-  if (mailboxCount === 0) {
-    nextSteps.push({
-      key: "mailbox",
-      title: "Connect Gmail",
-      body: "Outbound needs a healthy mailbox before anything can send.",
-      to: "/operations/mailboxes",
-      cta: "Open Mailboxes",
-    });
-  }
-  if (campaignCount === 0) {
-    nextSteps.push({
-      key: "campaign",
-      title: "Create your first campaign",
-      body: "Define the offer + ICP, then add contacts.",
-      to: "/campaigns",
-      cta: "Go to Campaigns",
-    });
-  } else if (atCampaignCap) {
-    nextSteps.push({
-      key: "cap",
-      title: "Campaign limit reached",
-      body: `Free plan allows ${usage.usage.campaigns_limit} active campaign. Archive one or upgrade.`,
-      to: "/billing",
-      cta: "View plan",
-    });
-  }
-  if (campaignCount > 0 && mailboxCount > 0) {
-    nextSteps.push({
-      key: "ops",
-      title: "Check Operations",
-      body: "Confirm launch readiness, pending approvals, and mailbox health.",
-      to: "/operations",
-      cta: "Open Operations",
-    });
-  }
-
   return (
-    <div>
-      {showWizard && (
-        <OnboardingWizard onComplete={finishWizard} onSkip={skipWizard} />
-      )}
-
+    <div className="overview">
       <div className="page-head">
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <PulseDot size={10} color="#D86B23" />
-            <HeaderTag variant={3} text="REVENUE COCKPIT" />
-          </div>
-          <h1 style={{ marginTop: 6 }}>Dashboard</h1>
-          <p className="muted small" style={{ margin: "2px 0 0" }}>
-            Campaign status, approvals, mailbox health, and ROI proof
-          </p>
+          <h1>Overview</h1>
+          <p className="muted">Review campaign activity and recorded outcomes.</p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" className="btn" onClick={() => setShowWizard(true)}>
-            ⚡ 3-Min Website Wizard
-          </button>
-          <Link to="/campaigns" className="btn primary">
-            Campaigns
-          </Link>
-        </div>
+        <Link className="btn primary" to={atLimit ? "/billing" : "/explore"}>{atLimit ? "View plan" : "New campaign"}</Link>
       </div>
-
-      {nextSteps.length > 0 && (
-        <div className="card" style={{ position: "relative", marginBottom: 18 }}>
-          <CornerBrackets variant="all" size={7} color="#0A0A0A" offset={-1} />
-          <HeaderTag variant={1} text="NEXT ACTIONS" />
-          <div style={{ display: "grid", gap: 12, marginTop: 10 }}>
-            {nextSteps.map((step) => (
-              <div
-                key={step.key}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 700 }}>{step.title}</div>
-                  <p className="muted small" style={{ margin: "2px 0 0" }}>
-                    {step.body}
-                  </p>
-                </div>
-                <Link className="btn small primary" to={step.to}>
-                  {step.cta}
-                </Link>
+      {[[summary, "campaigns"], [mail, "mailboxes"], [usage, "usage"]].map(([resource, label]) => resource.error && (
+        <p key={label} className="error" role="alert">Couldn’t load {label}. {resource.error} <button className="btn" onClick={resource.refresh}>Retry</button></p>
+      ))}
+      {summary.loading && <p role="status">Loading campaign activity…</p>}
+      {totals && (
+        <>
+          <section className="card overview-next">
+            <div>
+              <p className="eyebrow">{current.length ? "Campaigns" : "Getting started"}</p>
+              <h2>{current.length ? `${current.length} current · ${totals.active_campaigns} marked active` : "Prepare your first message"}</h2>
+              <p className="muted">{current.length
+                ? "Open a campaign to review checks, approve drafts and follow up on replies."
+                : "Write your offer, add contacts and review the launch checks. Connect Gmail when you’re ready."}</p>
+            </div>
+            <Link className="btn" to={current.length ? "/campaigns" : "/explore"}>{current.length ? "View campaigns" : "Write a message"}</Link>
+          </section>
+          {ready === 0 && <p className="notice">No Gmail mailbox is ready for campaigns. <Link to="/operations/mailboxes">Review mailboxes</Link></p>}
+          {atLimit && <p className="notice">You’re using all {limits.campaigns_limit} campaign slots. <Link to="/billing">Review usage</Link></p>}
+          <div className="section-head"><h2>All-time outcomes</h2></div>
+          <div className="stat-grid">
+            {cards.map(([label, value]) => (
+              <div key={label} className="stat-card">
+                <div className="stat-label">{label}</div>
+                <div className="stat-value">{value ?? "—"}</div>
               </div>
             ))}
           </div>
-        </div>
-      )}
-
-      <div className="stat-grid">
-        {cards.map((c) => (
-          <div key={c.label} className="stat-card" style={{ position: "relative" }}>
-            <CornerBrackets variant="diagonal" size={6} color="#0A0A0A" offset={-1} />
-            <div className="stat-value">{c.value}</div>
-            <div className="stat-label">{c.label}</div>
-          </div>
-        ))}
-      </div>
-      <p className="muted small">
-        Email send cost in this ledger is a flat 1¢ per successful send, not measured mailbox spend. Margin includes that placeholder. Revenue is shown only when an outcome was recorded.
-      </p>
-
-      <h2>Active Campaigns</h2>
-      <table className="data">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Status</th>
-            <th className="num">Qualified</th>
-            <th className="num">Revenue</th>
-          </tr>
-        </thead>
-        <tbody>
-          {(data.campaigns || []).map((c) => (
-            <tr key={c.id}>
-              <td>
-                <Link to={`/campaigns/${c.id}`}>{c.name || c.customer_name}</Link>
-              </td>
-              <td>
-                <span className={`pill pill-${c.status}`}>{c.status}</span>
-              </td>
-              <td className="num">{c.qualified ?? c.meetings_booked ?? 0}</td>
-              <td className="num">{money(c.revenue_cents)}</td>
-            </tr>
-          ))}
-          {(data.campaigns || []).length === 0 && (
-            <tr>
-              <td colSpan="4" className="muted">
-                No campaigns yet. Use the 3-Min Website Wizard or open Campaigns.
-              </td>
-            </tr>
+          <p className="muted small">Includes cancelled campaigns. Estimated costs exclude mailbox subscriptions.</p>
+          {current.length > 0 && (
+            <section className="card">
+              <div className="section-head"><h2>Campaigns</h2><Link to="/campaigns">View all</Link></div>
+              <ul className="event-list">
+                {current.slice(0, 6).map((c) => (
+                  <li key={c.id}><Link to={`/campaigns/${c.id}`}>{c.name}</Link><span>{c.qualified} qualified</span></li>
+                ))}
+              </ul>
+            </section>
           )}
-        </tbody>
-      </table>
-
-      {usage && (
-        <p className="muted small" style={{ marginTop: 16 }}>
-          Plan <GradientPill variant="peach">{usage.plan}</GradientPill>
-          {" "}· campaigns {usage.usage.campaigns}/{usage.usage.campaigns_limit}
-          {" "}· leads {usage.usage.leads_total}/{usage.usage.leads_limit}
-        </p>
+          {Boolean(cancelled.length) && (
+            <details className="card">
+              <summary>Cancelled campaigns ({cancelled.length})</summary>
+              <ul className="event-list">
+                {cancelled.map((c) => (
+                  <li key={c.id}><Link to={`/campaigns/${c.id}`}>{c.name}</Link><span>{c.qualified} qualified</span></li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
       )}
     </div>
   );

@@ -176,7 +176,7 @@ def test_smart_routed_adapter_fails_closed_without_healthy_mailbox(tmp_path):
 
     assert result.succeeded is False
     assert result.error == "no healthy mailbox available for tenant"
-    assert result.retryable is True
+    assert not result.retryable and result.output["policy_blocked"]
 
 
 @pytest.mark.asyncio

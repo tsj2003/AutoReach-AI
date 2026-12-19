@@ -7,16 +7,23 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
+  const [unavailable, setUnavailable] = useState(false);
+
   useEffect(() => {
     if (!getAccessToken()) {
       setLoading(false);
       return;
     }
-    api
-      .get("/api/auth/me")
-      .then(setUser)
-      .catch(() => clearTokens())
-      .finally(() => setLoading(false));
+    const request = new AbortController();
+    api.get("/api/auth/me", { signal: request.signal })
+      .then((me) => { if (!request.signal.aborted) setUser(me); })
+      .catch((error) => {
+        if (request.signal.aborted) return;
+        if (error.status === 401 || error.status === 403) clearTokens();
+        else setUnavailable(true);
+      })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
   }, []);
 
   async function login(email, password) {
@@ -69,6 +76,21 @@ export function AuthProvider({ children }) {
     clearTokens();
     setUser(null);
     window.location.href = "/app/login";
+  }
+
+  if (unavailable) {
+    return (
+      <main className="center">
+        <section className="card" role="alert">
+          <h1>Workspace unavailable</h1>
+          <p>We couldn’t confirm your session. Check your connection and try again.</p>
+          <div className="actions">
+            <button className="btn primary" onClick={() => window.location.reload()}>Retry</button>
+            <button className="btn" onClick={logout}>Sign out</button>
+          </div>
+        </section>
+      </main>
+    );
   }
 
   return (

@@ -1,24 +1,23 @@
 """Google Calendar free/busy + event booking for Attainly Unibox.
 
-Uses the same encrypted mailbox OAuth credentials as Gmail (DbTokenStore).
+Uses the same mailbox OAuth credentials as Gmail (DbTokenStore).
 Creates events on the primary calendar with optional Google Meet and
-sendUpdates=all so the prospect receives a Calendar invite email.
+sendUpdates=all to request a Calendar invitation.
 """
 
 from __future__ import annotations
 
-import logging
-import secrets
+import hashlib
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from engine.adapters.db_token_store import DbTokenStore
+from engine.adapters.gmail_token_store import gmail_credentials_are_sendable
 from engine.adapters.google_scopes import has_calendar_scopes, normalize_scopes
 from engine.auth.mailbox_models import Mailbox
-
-logger = logging.getLogger(__name__)
 
 
 class CalendarNotConnected(RuntimeError):
@@ -27,6 +26,18 @@ class CalendarNotConnected(RuntimeError):
 
 class CalendarApiError(RuntimeError):
     """Google Calendar API call failed."""
+
+
+class CalendarOutcomeUnknown(CalendarApiError):
+    """An insert may already have succeeded. Reconcile it before retrying."""
+
+
+class CalendarSlotUnavailable(RuntimeError):
+    """A requested time conflicts with an existing Calendar event."""
+
+
+class CalendarInputError(ValueError):
+    """The caller supplied an invalid time, timezone or attendee."""
 
 
 @dataclass(frozen=True)
@@ -68,36 +79,82 @@ def mailbox_scopes(mailbox: Mailbox) -> list[str]:
     return normalize_scopes(info.get("scopes"))
 
 
+def _calendar_ready(mailbox: Mailbox) -> bool:
+    """Check locally available capabilities without claiming provider acceptance."""
+    return (
+        mailbox.provider == "gmail" and mailbox.status == "active"
+        and has_calendar_scopes(mailbox_scopes(mailbox))
+        and gmail_credentials_are_sendable(mailbox.credentials_json)[0]
+    )
+
+
 def find_calendar_mailbox(store, tenant_id: str) -> Optional[Mailbox]:
-    """Return the first active mailbox that has Calendar event scope."""
+    """Return the first active Gmail mailbox with both Calendar permissions."""
     for m in store.list_mailboxes(tenant_id):
-        if m.status in ("revoked",):
-            continue
-        if has_calendar_scopes(mailbox_scopes(m)):
+        if _calendar_ready(m):
             return m
     return None
 
 
-def _parse_dt(value: str | datetime, *, default_tz: str = "UTC") -> datetime:
-    if isinstance(value, datetime):
-        dt = value
-    else:
-        raw = (value or "").strip()
-        if raw.endswith("Z"):
-            raw = raw[:-1] + "+00:00"
-        dt = datetime.fromisoformat(raw)
-    if dt.tzinfo is None:
-        try:
-            dt = dt.replace(tzinfo=ZoneInfo(default_tz))
-        except Exception:
-            dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+def _zone(name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise CalendarInputError("Use a valid IANA timezone such as Europe/London.") from exc
+
+
+def parse_calendar_time(value: str | datetime, *, default_tz: str | None = None) -> datetime:
+    """Reject ambiguous or skipped local times rather than silently changing a booking."""
+    try:
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            raw = value.strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}", raw):
+                raise ValueError
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            if default_tz is None:
+                raise ValueError
+            zone = _zone(default_tz)
+            dt = dt.replace(tzinfo=zone)
+            if dt.utcoffset() != dt.replace(fold=1).utcoffset():
+                raise CalendarInputError("Use an explicit UTC offset for times near a clock change.")
+        return dt.astimezone(timezone.utc)
+    except CalendarInputError:
+        raise
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise CalendarInputError("Use an ISO date and time with a UTC offset.") from exc
 
 
 def _build_calendar_service(creds):
     from googleapiclient.discovery import build  # type: ignore
 
     return build("calendar", "v3", credentials=creds, cache_discovery=False)
+
+
+def _busy_ranges(service, start: datetime, end: datetime, timezone_name: str):
+    body = {
+        "timeMin": start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "timeMax": end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "timeZone": timezone_name,
+        "items": [{"id": "primary"}],
+    }
+    try:
+        fb = service.freebusy().query(body=body).execute()
+        primary = fb["calendars"]["primary"]
+        if fb.get("error") or primary.get("errors") or not isinstance(primary.get("busy"), list):
+            raise ValueError
+        ranges = []
+        for block in primary["busy"]:
+            left = parse_calendar_time(block["start"])
+            right = parse_calendar_time(block["end"])
+            if right <= left:
+                raise ValueError
+            ranges.append((left, right))
+        return ranges
+    except Exception as exc:
+        raise CalendarApiError("Calendar availability could not be verified. Try again.") from exc
 
 
 class GoogleCalendarService:
@@ -113,12 +170,8 @@ class GoogleCalendarService:
             m = self._store.get_mailbox(self._mailbox_id)
             if m is None or m.tenant_id != self._tenant_id:
                 raise CalendarNotConnected("mailbox not found for tenant")
-            if m.status == "revoked":
-                raise CalendarNotConnected("mailbox revoked — reconnect Calendar")
-            if not has_calendar_scopes(mailbox_scopes(m)):
-                raise CalendarNotConnected(
-                    "mailbox connected without Calendar scopes — reconnect Calendar"
-                )
+            if not _calendar_ready(m):
+                raise CalendarNotConnected("Reconnect an active Gmail mailbox with Calendar permissions.")
             return m
         m = find_calendar_mailbox(self._store, self._tenant_id)
         if m is None:
@@ -130,13 +183,20 @@ class GoogleCalendarService:
     def _credentials(self, mailbox: Mailbox):
         return DbTokenStore(store=self._store, mailbox_id=mailbox.id).load()
 
+    def _service(self, mailbox: Mailbox):
+        try:
+            return _build_calendar_service(self._credentials(mailbox))
+        except Exception as exc:
+            raise CalendarNotConnected("Google Calendar not connected. Reconnect this mailbox.") from exc
+
     def status(self) -> dict[str, Any]:
         mailboxes = [
             m
             for m in self._store.list_mailboxes(self._tenant_id)
-            if m.status != "revoked"
+            if m.status == "active" and m.provider == "gmail"
+            and (not self._mailbox_id or m.id == self._mailbox_id)
         ]
-        cal = find_calendar_mailbox(self._store, self._tenant_id)
+        cal = next((m for m in mailboxes if _calendar_ready(m)), None)
         gmail = mailboxes[0] if mailboxes else None
         scopes = mailbox_scopes(cal) if cal else (mailbox_scopes(gmail) if gmail else [])
         return {
@@ -161,12 +221,7 @@ class GoogleCalendarService:
         now: datetime | None = None,
     ) -> list[FreeSlot]:
         mailbox = self.resolve_mailbox()
-        creds = self._credentials(mailbox)
-        try:
-            tz = ZoneInfo(timezone_name)
-        except Exception:
-            tz = ZoneInfo("UTC")
-            timezone_name = "UTC"
+        tz = _zone(timezone_name)
 
         now_utc = now or datetime.now(timezone.utc)
         local_now = now_utc.astimezone(tz)
@@ -177,29 +232,7 @@ class GoogleCalendarService:
             hour=workday_end_hour, minute=0, second=0, microsecond=0
         )
 
-        service = _build_calendar_service(creds)
-        body = {
-            "timeMin": window_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "timeMax": window_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "timeZone": timezone_name,
-            "items": [{"id": "primary"}],
-        }
-        try:
-            fb = service.freebusy().query(body=body).execute()
-        except Exception as exc:
-            raise CalendarApiError(f"freebusy query failed: {exc}") from exc
-
-        busy_raw = (
-            ((fb or {}).get("calendars") or {}).get("primary") or {}
-        ).get("busy") or []
-        busy_ranges: list[tuple[datetime, datetime]] = []
-        for b in busy_raw:
-            try:
-                busy_ranges.append(
-                    (_parse_dt(b["start"]), _parse_dt(b["end"]))
-                )
-            except Exception:
-                continue
+        busy_ranges = _busy_ranges(self._service(mailbox), window_start, window_end, timezone_name)
 
         slots: list[FreeSlot] = []
         cursor = window_start
@@ -211,6 +244,7 @@ class GoogleCalendarService:
             end_local = (cursor + slot_len).astimezone(tz)
             in_workday = (
                 local.weekday() < 5
+                and local.date() == end_local.date()
                 and local.hour >= workday_start_hour
                 and end_local.hour <= workday_end_hour
                 and not (end_local.hour == workday_end_hour and end_local.minute > 0)
@@ -238,15 +272,25 @@ class GoogleCalendarService:
         create_meet: bool = True,
     ) -> BookedEvent:
         mailbox = self.resolve_mailbox()
-        creds = self._credentials(mailbox)
-        start = _parse_dt(start_iso, default_tz=timezone_name)
-        end = _parse_dt(end_iso, default_tz=timezone_name)
+        _zone(timezone_name)
+        start = parse_calendar_time(start_iso, default_tz=timezone_name)
+        end = parse_calendar_time(end_iso, default_tz=timezone_name)
         if end <= start:
-            raise CalendarApiError("end_iso must be after start_iso")
+            raise CalendarInputError("end_iso must be after start_iso")
+        if start <= datetime.now(timezone.utc):
+            raise CalendarInputError("Choose a future meeting time.")
 
         attendee_email = (prospect_email or "").strip().lower()
-        if not attendee_email or "@" not in attendee_email:
-            raise CalendarApiError("prospect_email is required")
+        if not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+", attendee_email):
+            raise CalendarInputError("A valid prospect email is required.")
+
+        service = self._service(mailbox)
+        if _overlaps_busy(start, end, _busy_ranges(service, start, end, timezone_name)):
+            raise CalendarSlotUnavailable("That Calendar slot is busy. Choose a different time.")
+        # Google accepts lowercase base32hex IDs. A stable subset of that alphabet
+        # lets the provider recognize the same invitation after a network retry.
+        identity = "\n".join((self._tenant_id, mailbox.id, attendee_email, start.isoformat(), end.isoformat()))
+        event_id = hashlib.sha256(identity.encode()).hexdigest()
 
         display = (prospect_name or "").strip() or attendee_email.split("@")[0]
         summary = (title or "").strip() or f"Attainly intro with {display}"
@@ -255,6 +299,7 @@ class GoogleCalendarService:
         )
 
         event: dict[str, Any] = {
+            "id": event_id,
             "summary": summary,
             "description": desc,
             "start": {
@@ -271,12 +316,11 @@ class GoogleCalendarService:
         if create_meet:
             event["conferenceData"] = {
                 "createRequest": {
-                    "requestId": f"attainly-{secrets.token_hex(8)}",
+                    "requestId": f"attainly-{event_id}",
                     "conferenceSolutionKey": {"type": "hangoutsMeet"},
                 }
             }
 
-        service = _build_calendar_service(creds)
         try:
             created = (
                 service.events()
@@ -289,7 +333,16 @@ class GoogleCalendarService:
                 .execute()
             )
         except Exception as exc:
-            raise CalendarApiError(f"create event failed: {exc}") from exc
+            status = getattr(getattr(exc, "resp", None), "status", None)
+            if status in (400, 401, 403, 404, 422, 429):
+                raise CalendarApiError(f"Google Calendar rejected the invitation (HTTP {status}).") from exc
+            raise CalendarOutcomeUnknown(
+                f"Check Calendar event {event_id} before retrying. Its creation could not be confirmed."
+            ) from exc
+        if not isinstance(created, dict) or not created.get("id") or created.get("status") == "cancelled":
+            raise CalendarOutcomeUnknown(
+                f"Check Calendar event {event_id} before retrying. Its creation could not be confirmed."
+            )
 
         meet_link = _extract_meet_link(created)
         return BookedEvent(
@@ -320,9 +373,6 @@ def _extract_meet_link(event: dict[str, Any]) -> str:
     conf = event.get("conferenceData") or {}
     for ep in conf.get("entryPoints") or []:
         if (ep.get("entryPointType") or "") == "video" and ep.get("uri"):
-            return str(ep["uri"])
-    for ep in conf.get("entryPoints") or []:
-        if ep.get("uri"):
             return str(ep["uri"])
     return ""
 

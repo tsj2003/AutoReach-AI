@@ -1,10 +1,4 @@
-"""ESP matching is wired into the live dispatch router (not just a stray module).
-
-Gmail→Gmail / Outlook→Outlook improves primary-inbox placement. The router
-should PREFER a same-ESP healthy mailbox, but ordering must never override the
-health fail-safe.
-"""
-
+"""The Gmail-only provider must neither select nor fall back to unsupported mailboxes."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -75,8 +69,8 @@ async def test_esp_preference_never_breaks_health_failsafe(tmp_path):
     chosen = await router.get_next_available_mailbox(
         tenant_id="t", recipient_email="buyer@gmail.com"
     )
-    # Prefers gmail, but it's unhealthy → falls through to the healthy outlook box.
-    assert chosen.id == "mbx-outlook"
+    # Outlook cannot be used by the Gmail-only adapter.
+    assert chosen is None
 
 
 def test_normalize_provider_bridges_mailbox_and_esp_vocab():

@@ -203,6 +203,7 @@ def test_terminal_states_are_correct():
     assert TERMINAL_STATES == frozenset({
         JobState.SUCCEEDED,
         JobState.REJECTED,
+        JobState.DELIVERY_UNKNOWN,
         JobState.DEAD_LETTERED,
     })
     for s in TERMINAL_STATES:

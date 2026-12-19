@@ -93,7 +93,7 @@ class ReplyActionExecutor:
                     self._emit(EventKind.REPLY_SENT, reply, {"mode": "autopilot"})
                     return ReplyActionResult("auto_sent", True, "interested reply auto-sent")
                 # fall through to flag if send failed
-            self._emit(EventKind.REPLY_DRAFT_APPROVED, reply, {"mode": "hitl", "pending": True})
+            self._emit(EventKind.REPLY_ACTION, reply, {"mode": "hitl", "pending": True})
             return ReplyActionResult("flagged_for_approval", False, "interested reply flagged for approval")
 
         # objection / other → always HITL
@@ -110,7 +110,7 @@ class ReplyActionExecutor:
                 full_name=p.full_name, company=p.company, title=p.title,
                 raw=p.raw, research=p.research, status="dead", created_at=p.created_at,
             ))
-        self._emit(EventKind.REPLY_SENT, reply, {"action": "marked_not_interested", "auto": True})
+        self._emit(EventKind.REPLY_ACTION, reply, {"action": "marked_not_interested", "auto": True})
         return ReplyActionResult("not_interested", False, "prospect marked not interested, sequence stopped")
 
     def _defer_for_ooo(self, reply: Reply, *, default_days: int = 7) -> ReplyActionResult:
@@ -144,7 +144,7 @@ class ReplyActionExecutor:
                 status="contacted",
                 created_at=p.created_at,
             ))
-        self._emit(EventKind.REPLY_SENT, reply, {
+        self._emit(EventKind.REPLY_ACTION, reply, {
             "action": "ooo_rescheduled", "auto": True, "resume_at": resume_at.isoformat(),
         })
         return ReplyActionResult("ooo_rescheduled", False, f"follow-up rescheduled to {resume_at.date()}")
@@ -152,7 +152,7 @@ class ReplyActionExecutor:
     def _handle_referral(self, reply: Reply, *, mode: str) -> ReplyActionResult:
         """Flag the referral for the operator. New-prospect creation is operator-confirmed
         (we don't auto-email a referred contact without a human in the loop)."""
-        self._emit(EventKind.REPLY_DRAFT_APPROVED, reply, {
+        self._emit(EventKind.REPLY_ACTION, reply, {
             "action": "referral", "pending": True, "mode": mode,
         })
         return ReplyActionResult("flagged_for_approval", False, "referral flagged for operator intro")
@@ -169,7 +169,7 @@ class ReplyActionExecutor:
                 raw=p.raw, research=p.research, status="unsubscribed",
                 created_at=p.created_at,
             ))
-        self._emit(EventKind.REPLY_SENT, reply, {"action": "unsubscribed", "auto": True})
+        self._emit(EventKind.REPLY_ACTION, reply, {"action": "unsubscribed", "auto": True})
         return ReplyActionResult("unsubscribed", False, "prospect unsubscribed + sequence stopped")
 
     def _mark_sent(self, reply: Reply) -> None:

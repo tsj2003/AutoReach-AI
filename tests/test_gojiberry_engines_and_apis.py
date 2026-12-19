@@ -199,7 +199,8 @@ def test_gojiberry_full_api_flow(gb_client: TestClient):
     assert r_camp.status_code == 201, r_camp.text
     camp = r_camp.json()
     campaign_id = camp["id"]
-    assert camp["reply_mode"] == "autopilot"
+    assert camp["requested_reply_mode"] == "autopilot"
+    assert camp["reply_mode"] == "hitl" and camp["execution_mode"] == "Human approval"
     assert camp["agent_type"] == "lookalike"
     assert camp["split_linkedin_messages"] is True
     assert camp["subject_template"] == "Quick thought for {first_name}"
@@ -287,8 +288,9 @@ def test_gojiberry_full_api_flow(gb_client: TestClient):
 
     r_ph = gb_client.post(f"/api/enrichment/prospect/{pid}/phone", headers=headers, json={"country_code": "+1"})
     assert r_ph.status_code == 200
-    assert r_ph.json()["phone"].startswith("+1-")
-    assert r_ph.json()["phone_2"].startswith("+1-")
+    assert r_ph.json()["verification_status"] == "unknown"
+    assert r_ph.json()["persisted"] is False
+    assert all(r_ph.json()[slot] is None for slot in ("phone", "phone_2", "phone_3"))
 
     # 6. Website Visitor De-Anonymization Pixel
     r_js = gb_client.get("/api/visitors/wv.js")

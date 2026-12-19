@@ -29,7 +29,7 @@ first-touch email per prospect, no follow-ups.
 
 How "next step" is determined
 -----------------------------
-For each prospect we count their `email.sent` + `linkedin.sent` events:
+For each prospect we count accepted outbound email steps, excluding inbox replies:
     sent_count == 0  → send step 1 (first touch)
     sent_count >= 1  → if a next step exists AND the per-step delay has
                        elapsed since the last send → send it
@@ -53,9 +53,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
 from engine.core.protocols import AgentContext, CostLedger
-from engine.core.types import Agent, CostEntry, Job, JobKind
+from engine.core.types import Agent, Job, JobKind
+from engine.llm.metering import metered_draft
 from engine.llm import GeminiClient, personalize_outbound
-from engine.services.ai_email_critic import build_ai_critic
 from engine.services.deliverability_guardian import DeliverabilityGuardian
 
 logger = logging.getLogger(__name__)
@@ -240,31 +240,27 @@ class OutboundAgentV1:
             and self._gemini is not None
         )
 
-        # HITL trust ramp counts total sends across the engagement.
-        _PROGRESS_KINDS = frozenset({"email.sent", "linkedin.sent"})
-        all_events = list(context.list_recent_events(engagement.id, limit=5000))
-        sent_so_far = sum(1 for ev in all_events if ev.kind.value in _PROGRESS_KINDS)
-        requires_approval = sent_so_far < threshold
-
-        # Build a per-prospect view of their sent history from the event log.
-        # prospect_id -> (sent_count, last_sent_at)
-        sent_history: dict[str, tuple[int, datetime]] = {}
-        for ev in all_events:
-            if ev.kind.value in _PROGRESS_KINDS and ev.prospect_id:
-                count, last = sent_history.get(ev.prospect_id, (0, None))
-                new_last = ev.occurred_at if (last is None or (ev.occurred_at and ev.occurred_at > last)) else last
-                sent_history[ev.prospect_id] = (count + 1, new_last)
-
         now = datetime.now(timezone.utc)
-        # LLM critic activates only when OPENAI_API_KEY is set (else deterministic-only).
-        guardian = DeliverabilityGuardian(llm_critic=build_ai_critic())
+        delays = []
+        for step in sequence[1:]:
+            days = step.get("wait_days")
+            if days is None:
+                days = step.get("delay_days")
+            delays.append(max(0, int(3 if days in (None, "") else days)))
+        sent_so_far, followups = context.sequence_progress(
+            engagement.id, delays=delays, now=now, limit=batch,
+        )
+        requires_approval = sent_so_far < threshold
+        sent_history = {p.id: count for p, count in followups}
+        # The standard draft check is local. A configured provider key is not an instruction to spend.
+        guardian = DeliverabilityGuardian()
         jobs: list[Job] = []
         scheduled_count = 0
 
         # Consider both brand-new prospects and those mid-sequence (contacted).
         candidates: list = []
-        candidates.extend(context.list_prospects(engagement.id, status="new", limit=batch))
-        candidates.extend(context.list_prospects(engagement.id, status="contacted", limit=batch))
+        candidates.extend(context.list_prospects(engagement.id, status="new", limit=batch, unplanned_only=True))
+        candidates.extend(p for p, _ in followups)
 
         from engine.signals.prioritization import sort_prospects_by_priority
 
@@ -277,12 +273,15 @@ class OutboundAgentV1:
             if prospect.id in seen_ids:
                 continue
             seen_ids.add(prospect.id)
+            from engine.services.inbound import deferred
+            if deferred(prospect.raw, now):
+                continue
             if prospect.status in _TERMINAL_PROSPECT_STATUSES:
                 continue
             if scheduled_count >= batch:
                 break
 
-            sent_count, last_sent_at = sent_history.get(prospect.id, (0, None))
+            sent_count = sent_history.get(prospect.id, 0)
             next_step_index = sent_count  # 0-based index into `sequence`
 
             # Whole sequence done for this prospect.
@@ -307,16 +306,8 @@ class OutboundAgentV1:
             elif not prospect.email:
                 continue
 
-            # Delay gate for follow-ups (step 1 sends immediately).
-            if next_step_index > 0:
-                wait_days = int(step_cfg.get("wait_days") or step_cfg.get("delay_days") or 3)
-                if last_sent_at is not None:
-                    ready_at = last_sent_at + timedelta(days=wait_days)
-                    if now < ready_at:
-                        continue  # not time for the next step yet
-
+            # Follow-ups have already passed their delay and duplicate checks in storage.
             scheduled = now + timedelta(seconds=gap_seconds * scheduled_count)
-            scheduled_count += 1
 
             subject_template = step_cfg.get("subject_template", "Quick question for {first_name}")
             body_template = step_cfg.get(
@@ -408,14 +399,17 @@ class OutboundAgentV1:
                 }
                 base_subject = subject_template.replace("{offer}", engagement.offer or "")
                 base_body = body_template.replace("{offer}", engagement.offer or "")
-                pres = personalize_outbound(
-                    offer=engagement.offer or "",
-                    subject_template=base_subject,
-                    body_template=base_body,
-                    research=_research_str or icp_fact,
-                    prospect_fields=prospect_fields,
-                    client=self._gemini,
+                job_id = _deterministic_job_id(engagement.id, prospect.id, "email.send", step_number)
+                pres = metered_draft(
+                    lambda: personalize_outbound(
+                        offer=engagement.offer or "", subject_template=base_subject, body_template=base_body,
+                        research=_research_str or icp_fact, prospect_fields=prospect_fields, client=self._gemini,
+                    ),
+                    ledger=self._ledger, engagement_id=engagement.id, job_id=job_id, step=step_number,
+                    key="cost_pers_" + job_id, purpose="outbound_personalize",
                 )
+                if pres is None:
+                    continue
                 payload["subject"] = pres.subject
                 payload["body_text"] = pres.body_text
                 payload["personalized"] = not pres.fallback_used
@@ -423,24 +417,6 @@ class OutboundAgentV1:
                 payload["personalization_used_fields"] = list(pres.used_fields)
                 if pres.fallback_used:
                     payload["personalization_error"] = pres.error or "fallback used"
-                if pres.estimated_cost_cents > 0 and self._ledger is not None:
-                    self._ledger.debit(
-                        CostEntry(
-                            id=f"cost_pers_{_deterministic_job_id(engagement.id, prospect.id, 'email.send', step_number)}",
-                            engagement_id=engagement.id,
-                            job_id=_deterministic_job_id(engagement.id, prospect.id, "email.send", step_number),
-                            category="llm",
-                            amount_cents=pres.estimated_cost_cents,
-                            metadata={
-                                "purpose": "outbound_personalize",
-                                "step": step_number,
-                                "cost_basis": pres.cost_basis,
-                                "cost_micro_usd": pres.cost_micro_usd,
-                                "prompt_tokens": pres.prompt_tokens,
-                                "output_tokens": pres.output_tokens,
-                            },
-                        )
-                    )
 
             rendered_subject, rendered_body, rendered_html = merge_email_copy(payload)
             payload["subject"] = rendered_subject
@@ -467,6 +443,7 @@ class OutboundAgentV1:
 
             job_kind = JobKind.LINKEDIN_ACTION if is_li_step else JobKind.EMAIL_SEND
             kind_key = "linkedin.action" if is_li_step else "email.send"
+            scheduled_count += 1
             jobs.append(
                 Job(
                     id=_deterministic_job_id(engagement.id, prospect.id, kind_key, step_number),

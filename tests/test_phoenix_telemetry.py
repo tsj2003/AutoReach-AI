@@ -1,24 +1,65 @@
 import json
+from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
+from threading import Thread
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
 
 from engine.runtime.context import ExecutionResult, TenantContext
 from engine.telemetry.provider import setup_phoenix_telemetry_from_env
 from engine.telemetry.tracer import TracedWorkerContext
 
 
-def test_telemetry_provider_can_initialize_from_env():
-    """Test that the provider can initialize from environment variables."""
-    provider = setup_phoenix_telemetry_from_env(
-        {"AUTOREACH_PHOENIX_ENDPOINT": "http://phoenix:6006/v1/traces"}
-    )
+def test_telemetry_provider_can_initialize_from_env(monkeypatch):
+    """Send one real OTLP payload to a disposable local receiver only."""
+    seen = []
 
-    # The provider should return a TracerProvider or None
-    # With the new implementation, it should work even if OTLP is not available
-    assert provider is None or isinstance(provider, TracerProvider)
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+    with HTTPServer(("127.0.0.1", 0), Collector) as server:
+        receiver = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        receiver.start()
+        try:
+            # Avoid replacing the process-wide provider used by unrelated tests.
+            with patch("engine.telemetry.provider.trace.set_tracer_provider") as register:
+                provider = setup_phoenix_telemetry_from_env({
+                    "AUTOREACH_PHOENIX_ENDPOINT": f"http://127.0.0.1:{server.server_port}/v1/traces",
+                    "AUTOREACH_SERVICE_NAME": "local-export-check",
+                })
+            assert isinstance(provider, TracerProvider)
+            try:
+                register.assert_called_once_with(provider)
+                with provider.get_tracer("audit").start_as_current_span("local-operation"):
+                    pass
+                assert provider.force_flush(timeout_millis=5000)
+            finally:
+                provider.shutdown()
+        finally:
+            server.shutdown()
+            receiver.join(timeout=2)
+
+    assert [path for path, _ in seen] == ["/v1/traces"]
+    batch = ExportTraceServiceRequest.FromString(seen[0][1]).resource_spans
+    assert len(batch) == 1
+    assert {a.key: a.value.string_value for a in batch[0].resource.attributes}["service.name"] == "local-export-check"
+    assert [span.name for scope in batch[0].scope_spans for span in scope.spans] == ["local-operation"]
 
 
 def test_telemetry_provider_can_disable_telemetry():
@@ -30,14 +71,22 @@ def test_telemetry_provider_can_disable_telemetry():
     assert provider is None
 
 
-def test_telemetry_provider_fallback_to_console():
-    """Test that the provider falls back to console export when OTLP is unavailable."""
-    provider = setup_phoenix_telemetry_from_env(
-        {"AUTOREACH_PHOENIX_ENDPOINT": "http://localhost:6006/v1/traces"}
-    )
-
-    # Should return a provider even if OTLP is not available
-    assert provider is None or isinstance(provider, TracerProvider)
+def test_telemetry_provider_fallback_to_console(monkeypatch):
+    """Simulate a missing OTLP dependency and assert actual console output."""
+    target = StringIO()
+    monkeypatch.setattr("engine.telemetry.provider.ConsoleSpanExporter", partial(ConsoleSpanExporter, out=target))
+    monkeypatch.setattr("engine.telemetry.provider.OTLP_AVAILABLE", False)
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+    with patch("engine.telemetry.provider.trace.set_tracer_provider"):
+        provider = setup_phoenix_telemetry_from_env({})
+    assert isinstance(provider, TracerProvider)
+    try:
+        with provider.get_tracer("audit").start_as_current_span("local-fallback"):
+            pass
+        assert provider.force_flush(timeout_millis=5000)
+    finally:
+        provider.shutdown()
+    assert json.loads(target.getvalue())["name"] == "local-fallback"
 
 
 @pytest.mark.asyncio

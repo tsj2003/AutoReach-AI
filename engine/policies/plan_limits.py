@@ -8,6 +8,7 @@ connect) and surfaced at /api/billing/usage.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 
 @dataclass(frozen=True)
@@ -35,3 +36,20 @@ PLANS: dict[str, PlanLimits] = {
 
 def get_plan_limits(plan: str) -> PlanLimits:
     return PLANS.get(plan, PLANS["free"])
+
+
+class CampaignLimitExceeded(ValueError):
+    """No available campaign slot in the current workspace plan."""
+
+
+def effective_plan(tenant, *, now: datetime | None = None) -> str:
+    """A paid plan has no trial end. SQLite's naive timestamps represent UTC."""
+    if not tenant:
+        return "free"
+    end = getattr(tenant, "trial_ends_at", None)
+    if end is not None:
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        if (now or datetime.now(timezone.utc)) >= end:
+            return "free"
+    return get_plan_limits(tenant.plan).plan

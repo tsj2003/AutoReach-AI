@@ -45,7 +45,7 @@ router = APIRouter(prefix="/api/billing", tags=["billing"])
 
 PURCHASABLE_PLANS: dict[str, dict] = {
     "starter": {"name": "Starter", "amount": 290000, "blurb": "5 campaigns · 3 mailboxes · 5k leads"},
-    "pro": {"name": "Pro", "amount": 790000, "blurb": "25 campaigns · 15 mailboxes · 50k leads · unlimited-feel"},
+    "pro": {"name": "Pro", "amount": 790000, "blurb": "25 campaigns · 15 mailboxes · 50k leads · 1,000 emails per day"},
 }
 
 
@@ -114,9 +114,8 @@ def get_usage(
     limits = get_plan_limits(current_user.plan)
     engagements = list(store.list_engagements(tenant_id=current_user.tenant_id))
     active = [e for e in engagements if e.status != "cancelled"]
-    total_leads = sum(
-        len(list(store.list_prospects(e.id, limit=10_000))) for e in active
-    )
+    # Use the same tenant total as the write-side plan limit, including retained leads.
+    total_leads = store.count_prospects_for_tenant(current_user.tenant_id)
     return {
         "plan": limits.plan,
         "usage": {

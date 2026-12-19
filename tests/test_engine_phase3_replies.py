@@ -170,7 +170,7 @@ def test_classify_and_draft_auto_clears_suggested():
 def test_classify_and_draft_falls_back_when_gemini_unavailable():
     fake = _FakeGeminiClient(GeminiUnavailable("no api key"))
     out = classify_and_draft(snippet="hi there", client=fake)
-    assert out.classification == "objection"
+    assert out.classification == "needs_review"
     assert out.suggested_reply == ""
     assert out.fallback_used is True
     assert "no api key" in (out.error or "")
@@ -179,7 +179,7 @@ def test_classify_and_draft_falls_back_when_gemini_unavailable():
 def test_classify_and_draft_falls_back_on_gemini_error():
     fake = _FakeGeminiClient(GeminiError("network down"))
     out = classify_and_draft(snippet="hi there", client=fake)
-    assert out.classification == "objection"
+    assert out.classification == "needs_review"
     assert out.fallback_used is True
 
 
@@ -189,14 +189,14 @@ def test_classify_and_draft_rejects_invalid_label():
         "suggested_reply": "whatever",
     })
     out = classify_and_draft(snippet="hi", client=fake)
-    assert out.classification == "objection"
+    assert out.classification == "needs_review"
     assert out.fallback_used is True
     assert "invalid classification" in (out.error or "")
 
 
 def test_classify_and_draft_empty_snippet_short_circuits():
     out = classify_and_draft(snippet="   ")
-    assert out.classification == "objection"
+    assert out.classification == "needs_review"
     assert out.fallback_used is True
     assert out.estimated_cost_cents == 0
 
@@ -514,7 +514,7 @@ def test_detector_falls_back_when_gemini_fails(ops_kit, tmp_path):
         "thread_1": [
             _gmail_msg(msg_id="msg_out", from_addr="me@example.com", subject="s", snippet=""),
             _gmail_msg(msg_id="msg_in", from_addr="ceo@target.com",
-                       subject="Re: s", snippet="something something"),
+                       subject="Re: s", snippet="Can we schedule a demo?"),
         ],
     })
     failing_gemini = _FakeGeminiClient(GeminiError("api went down"))
@@ -530,7 +530,8 @@ def test_detector_falls_back_when_gemini_fails(ops_kit, tmp_path):
     assert result.replies_recorded == 1
     assert result.fell_back_to_default == 1
     replies = list(ops.list_replies(eng.id))
-    assert replies[0].classification == "objection"  # safe default
+    assert replies[0].classification == "needs_review"
+    assert replies[0].suggested_reply == ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -646,3 +647,52 @@ class _FakeTokenStore:
 
     def is_invalid(self) -> bool:
         return self._invalid
+
+
+def test_mailbox_scoped_receipts_keep_two_prospects_separate(ops_kit):
+    from engine import Event, EventKind, Prospect
+    store, events, ledger, ops = ops_kit
+    eng, first = _seed_with_sent_email(store, events, ledger, thread_id="thread-a", mailbox_id="a")
+    second = Prospect(id="p_other", engagement_id=eng.id, email="second@example.test", status="contacted")
+    store.save_prospect(second)
+    events.emit(Event(id="second-send", kind=EventKind.EMAIL_SENT, engagement_id=eng.id,
+                      prospect_id=second.id, job_id="job-b", payload={
+                          "mailbox_id": "b", "gmail_thread_id": "thread-b", "to": second.email,
+                      }))
+    for mailbox, person, body in (("a", first, "Let me check."), ("b", second, "Please unsubscribe.")):
+        provider = _FakeGmailClient(threads={"thread-" + mailbox: [
+            _gmail_msg(msg_id="same-message-id", from_addr=person.email, subject="Re: Notes", snippet=body),
+        ]})
+        detector = GmailReplyDetector(store=store, events=events, ledger=ledger, ops=ops,
+                                     token_store=_FakeTokenStore(), sender_email=mailbox + "@example.test",
+                                     gmail_build=lambda creds: provider, mailbox_id=mailbox, gemini=None)
+        result = detector.poll(eng.id)
+        assert result.replies_recorded == 1 and not result.errors
+        assert detector.poll(eng.id).replies_recorded == 0
+    replies = store.list_replies(eng.id)
+    assert len(replies) == 2
+    assert {r.prospect_id: store.reply_origin(r.id)["mailbox_id"] for r in replies} == {
+        first.id: "a", second.id: "b",
+    }
+    assert store.get_prospect(first.id).status == "replied"
+    assert store.get_prospect(second.id).status == "unsubscribed"
+
+
+def test_unmatched_delivery_report_holds_even_a_prepared_followup(ops_kit):
+    store, events, ledger, ops = ops_kit
+    eng, lead = _seed_with_sent_email(store, events, ledger)
+    provider = _FakeGmailClient(threads={"thread_1": [
+        _gmail_msg(msg_id="unknown-report", from_addr="postmaster@example.test",
+                   subject="Mail report", snippet="A delivery needs attention."),
+    ]})
+    detector = GmailReplyDetector(store=store, events=events, ledger=ledger, ops=ops,
+                                 token_store=_FakeTokenStore(), sender_email="ops@example.test",
+                                 gmail_build=lambda creds: provider, gemini=None)
+    observed = detector.poll(eng.id)
+    assert len(observed.errors) == 1
+    assert store.get_prospect(lead.id).status == "delivery_review"
+    decision = store.reserve_delivery("prepared", eng.id, None, prospect_id=lead.id, outbound_to=lead.email)
+    assert not decision.allowed
+    assert not store.list_replies(eng.id)
+    assert not observed.bounces_detected
+    assert list(store.list_prospects(eng.id, status="delivery_review"))[0].id == lead.id

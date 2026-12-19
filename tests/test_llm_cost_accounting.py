@@ -62,3 +62,30 @@ def test_zero_usage_falls_back_to_chars():
     r = _result(GeminiUsage(0, 0, 0))
     cb = cost_breakdown_for_result(r, prompt="x" * 1000)
     assert cb.basis == "estimated_chars"
+
+
+def test_current_gemini_request_and_thinking_accounting(monkeypatch):
+    """Local HTTP response fixture. Verify the request, not provider availability."""
+    import io
+    import json
+    from engine.llm.gemini import GeminiClient
+
+    def fixture(req, **kwargs):
+        assert req.full_url.endswith("/gemini-3.5-flash-lite:generateContent")
+        body = json.loads(req.data)
+        assert body["generationConfig"] == {"responseMimeType": "application/json", "maxOutputTokens": 2048}
+        response = {
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": "unused", "thought": True}, {"text": '{"status":"ok"}'},
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 75,
+                              "thoughtsTokenCount": 25, "totalTokenCount": 1100},
+        }
+        return io.BytesIO(json.dumps(response).encode())
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setattr("urllib.request.urlopen", fixture)
+    result = GeminiClient(api_key="fixture").generate_json(prompt="status")
+    assert result.data == {"status": "ok"}
+    cost = cost_breakdown_for_result(result, prompt="status")
+    assert cost.output_tokens == 100 and cost.micro_usd == 550

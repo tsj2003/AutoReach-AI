@@ -17,11 +17,26 @@ def storage(tmp_path):
     return open_storage(f"sqlite:///{tmp_path/'seq.db'}")
 
 
+class AcceptedFixture:
+    """A provider acceptance double for sequence timing. Console previews must never advance steps."""
+    name = "test.accepted"
+
+    def handles(self, job):
+        return job.kind.value == "email.send"
+
+    def execute(self, job, *, context):
+        from engine.runtime.results import AdapterResultData
+        context.emit(Event(id=f"fixture_{job.id}", kind=EventKind.EMAIL_SENT,
+                           engagement_id=job.engagement_id, prospect_id=job.prospect_id,
+                           job_id=job.id, payload={"via": self.name}))
+        return AdapterResultData.ok(sent=True)
+
+
 def _runtime(storage):
     store, events, ledger = storage
     return EngineRuntime(
         store=store, events=events, ledger=ledger,
-        adapters=AdapterRegistry([ConsoleEmailAdapter()]),
+        adapters=AdapterRegistry([AcceptedFixture()]),
         agent_runners={OutboundAgentV1.runner_kind: OutboundAgentV1()},
     ), store, events, ledger
 
@@ -138,3 +153,35 @@ def test_backward_compat_no_sequence_single_send(storage):
         rt.run_once()
     succeeded = list(store.list_jobs_by_state(JobState.SUCCEEDED.value))
     assert len(succeeded) == 1  # only one send, ever
+
+
+def test_followup_beyond_first_batch_and_older_than_5000_unrelated_events(storage):
+    from engine.storage.sqlite import events_table
+    from dataclasses import replace
+
+    rt, store, events, _ = _runtime(storage)
+    _seed(store, prospects=14)
+    rt.run_once()
+    now = datetime.now(timezone.utc)
+    # The last contact is due. Earlier contacts are still within their delay.
+    with store._holder.conn() as c:
+        c.execute(events_table.update().where(
+            events_table.c.kind == "email.sent", events_table.c.prospect_id == "p9",
+        ).values(occurred_at=now - timedelta(days=4)))
+        c.execute(events_table.insert(), [
+            {"id": f"noise-{n}", "kind": "job.created", "engagement_id": "e", "occurred_at": now}
+            for n in range(5001)
+        ])
+    agent = store.get_agent("a")
+    store.save_agent(replace(agent, config={**agent.config, "hitl_threshold": 99}))
+    assert rt.tick()["planned"] == 1
+    job, = list(store.list_jobs_by_state("awaiting_approval"))
+    assert job.prospect_id == "p9" and job.payload["step"] == 2
+    assert rt.tick()["planned"] == 0
+
+
+def test_zero_wait_is_explicit(storage):
+    rt, store, events, _ = _runtime(storage)
+    _seed(store, sequence=[SEQUENCE[0], {**SEQUENCE[1], "wait_days": 0}])
+    rt.run_once()
+    assert sorted(j.payload["step"] for j in store.list_jobs_by_state("succeeded")) == [1, 2]

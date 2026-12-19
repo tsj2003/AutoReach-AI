@@ -51,7 +51,7 @@ def _ssl_context() -> Optional[ssl.SSLContext]:
     except Exception:  # pragma: no cover - depends on env
         return None
 
-DEFAULT_MODEL = "gemini-2.0-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
@@ -100,11 +100,11 @@ class GeminiClient:
         self,
         *,
         api_key: Optional[str] = None,
-        model: str = DEFAULT_MODEL,
+        model: Optional[str] = None,
         timeout_seconds: int = 30,
     ) -> None:
         self._api_key = (api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
-        self._model = model
+        self._model = model or os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
         self._timeout = timeout_seconds
 
     @property
@@ -129,19 +129,19 @@ class GeminiClient:
             raise GeminiUnavailable("GEMINI_API_KEY not configured")
 
         chosen_model = model or self._model
-        endpoint = (
-            f"{GEMINI_BASE}/{urllib.parse.quote(chosen_model)}:generateContent"
-            f"?key={urllib.parse.quote(self._api_key)}"
-        )
+        endpoint = f"{GEMINI_BASE}/{urllib.parse.quote(chosen_model, safe='')}:generateContent"
 
         contents = [{"role": "user", "parts": [{"text": prompt}]}]
         payload: dict[str, Any] = {
             "contents": contents,
             "generationConfig": {
-                "temperature": float(temperature),
                 "responseMimeType": "application/json",
+                "maxOutputTokens": 2048,
             },
         }
+        # Gemini 3.5 Flash-Lite and 3.6 Flash reject legacy sampling fields.
+        if not chosen_model.startswith("gemini-3"):
+            payload["generationConfig"]["temperature"] = float(temperature)
         if system_instruction:
             payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
@@ -149,7 +149,7 @@ class GeminiClient:
             req = urllib.request.Request(
                 endpoint,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": self._api_key},
                 method="POST",
             )
             with urllib.request.urlopen(
@@ -171,17 +171,16 @@ class GeminiClient:
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise GeminiError(f"gemini response not JSON: {exc}") from exc
 
-        text = (
-            response_data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-        )
-        if not text:
-            raise GeminiError(
-                f"gemini returned empty content (possible safety block); "
-                f"finishReason={response_data.get('candidates',[{}])[0].get('finishReason')}"
-            )
+        candidates = response_data.get("candidates") if isinstance(response_data, dict) else None
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            raise GeminiError("Gemini returned no candidate.")
+        candidate = candidates[0]
+        content = candidate.get("content") or {}
+        parts = content.get("parts") or [] if isinstance(content, dict) else []
+        text = "".join(part["text"] for part in parts if isinstance(part, dict) and
+                       not part.get("thought") and isinstance(part.get("text"), str))
+        if not text or candidate.get("finishReason") not in (None, "STOP"):
+            raise GeminiError(f"Gemini did not complete the response ({candidate.get('finishReason')}).")
 
         try:
             decoded = json.loads(text)
@@ -195,7 +194,8 @@ class GeminiClient:
         if isinstance(meta, dict):
             usage = GeminiUsage(
                 prompt_tokens=int(meta.get("promptTokenCount", 0) or 0),
-                output_tokens=int(meta.get("candidatesTokenCount", 0) or 0),
+                output_tokens=(int(meta.get("candidatesTokenCount", 0) or 0)
+                               + int(meta.get("thoughtsTokenCount", 0) or 0)),
                 total_tokens=int(meta.get("totalTokenCount", 0) or 0),
             )
 
@@ -203,9 +203,10 @@ class GeminiClient:
 
 
 # Gemini token pricing in USD per 1M TOKENS (not chars). Published rates for
-# gemini-2.0-flash as of Jan 2026 — update when Google changes pricing.
+# Standard paid API estimates, not invoices. Retain old rates for historical entries.
 _MODEL_TOKEN_PRICING_USD_PER_M: dict[str, tuple[float, float]] = {
-    "gemini-2.0-flash": (0.10, 0.40),  # (input, output)
+    "gemini-3.5-flash-lite": (0.30, 2.50),  # https://ai.google.dev/gemini-api/docs/pricing
+    "gemini-2.0-flash": (0.10, 0.40),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
 }
@@ -241,8 +242,12 @@ class CostBreakdown:
         }
 
 
+def _priced_model(model: str) -> str:
+    return next((key for key in _MODEL_TOKEN_PRICING_USD_PER_M if model == key or model.startswith(key + "-")), model)
+
+
 def _micro_usd_from_tokens(prompt_tokens: int, output_tokens: int, model: str) -> int:
-    in_rate, out_rate = _MODEL_TOKEN_PRICING_USD_PER_M.get(model, _DEFAULT_TOKEN_PRICING_USD_PER_M)
+    in_rate, out_rate = _MODEL_TOKEN_PRICING_USD_PER_M.get(_priced_model(model), _DEFAULT_TOKEN_PRICING_USD_PER_M)
     usd = (prompt_tokens * in_rate + output_tokens * out_rate) / 1_000_000
     return int(round(usd * 1_000_000))
 
@@ -268,7 +273,7 @@ def cost_breakdown_for_result(result: GeminiResult, *, prompt: str) -> CostBreak
         return CostBreakdown(
             cents=_cents_from_micro_usd(micro),
             micro_usd=micro,
-            basis="actual_tokens",
+            basis="actual_tokens" if _priced_model(result.model) in _MODEL_TOKEN_PRICING_USD_PER_M else "unknown_model_estimate",
             prompt_tokens=result.usage.prompt_tokens,
             output_tokens=result.usage.output_tokens,
             model=result.model,

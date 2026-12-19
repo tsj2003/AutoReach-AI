@@ -57,12 +57,27 @@ class EnrichmentWaterfall:
                 caps = provider.capabilities()
                 if not caps.configured:
                     continue
+                cost_id = f"cost_{secrets.token_hex(12)}"
+                if ledger and engagement_id and caps.cost_micro_usd > 0 and not ledger.hold_cost(
+                    engagement_id, cost_id, estimated_micro_usd=caps.cost_micro_usd,
+                ):
+                    continue
                 attempted.append(provider.provider_id)
                 if isinstance(provider, ProfileDataProvider):
                     result = provider.enrich(request, profile=profile)
                 else:
                     result = provider.enrich(request)
 
+                if ledger and engagement_id:
+                    if result.cost_micro_usd > 0:
+                        ledger.debit(CostEntry(
+                            id=cost_id, job_id=job_id, engagement_id=engagement_id, category="enrichment",
+                            amount_cents=(result.cost_micro_usd + 9999) // 10_000,
+                            metadata={"cost_micro_usd": result.cost_micro_usd, "provider": provider.provider_id,
+                                      "cost_basis": "provider_estimate", "trace_id": trace_id},
+                        ))
+                    elif caps.cost_micro_usd > 0:
+                        ledger.release_cost(cost_id)
                 total_cost += result.cost_micro_usd
                 if result.success:
                     merged_fields.update(result.fields)
@@ -73,15 +88,6 @@ class EnrichmentWaterfall:
 
                 if best_confidence >= min_confidence and _fields_satisfied(merged_fields, request.required_fields):
                     break
-
-            if ledger and engagement_id and total_cost > 0:
-                ledger.debit(CostEntry(
-                    id=f"cost_{secrets.token_hex(6)}",
-                    engagement_id=engagement_id,
-                    category="enrichment",
-                    amount_cents=max(1, total_cost // 10_000),
-                    metadata={"cost_micro_usd": total_cost, "providers": attempted, "trace_id": trace_id},
-                ))
 
             return WaterfallResult(
                 job_id=job_id,

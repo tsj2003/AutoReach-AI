@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; worker-src blob:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Campaign handoff check · Attainly</title>
+  <style>:root { font: 16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color: #23211f; background: #f7f6f3; --border:#dedbd6; --rust:#a43b0f; --muted:#595652; }
+* { box-sizing: border-box; }
+body, h1, h2, h3, p { margin: 0; }
+[hidden] { display: none !important; }
+.wrap { max-width: 1020px; margin: auto; padding-inline: clamp(16px,4vw,46px); }
+header { border-bottom: 1px solid var(--border); background: white; }
+.mast, .logo, nav, .heading, .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mast, .heading, .controls { justify-content: space-between; }
+.mast { padding-block: 16px; }
+.logo { font-size: 1.3rem; font-weight: 760; letter-spacing: -.05em; gap: 6px; }
+nav { gap: 18px; }
+nav a { color: var(--rust); font-weight: 600; font-size: .92rem; }
+#offline, .local { color: #166342; font-size: .87rem; font-weight: 600; }
+.local::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #258157; margin-right: 7px; }
+main { padding-block: clamp(24px,5vw,54px) 70px; }
+.intro { margin-bottom: 24px; }
+h1, h2, h3 { line-height: 1.12; text-wrap: balance; letter-spacing: -.04em; }
+h1 { margin: 8px 0 14px; font-size: clamp(2rem,4.7vw,3.4rem); }
+h2 { font-size: clamp(1.65rem,3.4vw,2.1rem); }
+h3 { font-size: 1.25rem; }
+.intro p:not(.tag) { font-size: 1.12rem; color: var(--muted); }
+.tag { text-transform: uppercase; font: 650 .78rem/1.3 ui-monospace,monospace; color: var(--rust); letter-spacing: .08em; margin-bottom: 6px; }
+.panel { padding: clamp(18px,3.2vw,30px); background: white; border: 1px solid var(--border); border-radius: 14px; margin-bottom: 16px; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+legend { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+.modes { display: inline-flex; max-width: 100%; padding: 4px; border-radius: 9px; background: #f2f0ec; }
+.modes label { cursor: pointer; display: flex; align-items: stretch; position: relative; }
+.modes input { opacity: 0; position: absolute; width: 1px; height: 1px; }
+.modes span { font-size: .94rem; display: flex; align-items: center; text-align: center; line-height: 1.3; border-radius: 6px; font-weight: 650; padding: 10px 16px; min-height: 42px; }
+.modes input:checked + span { background: white; box-shadow: 0 1px 4px #33200021; color: var(--rust); }
+:focus-visible, .modes input:focus-visible + span { outline: 3px solid #2a62ad; outline-offset: 3px; }
+#guide { margin-block: 18px; }
+.files, #numbers { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.files label { font-weight: 650; font-size: .95rem; }
+.files input { display: block; width: 100%; border: 1px dashed #99958d; background: #fcfbf8; border-radius: 8px; padding: 12px; margin-top: 6px; overflow: hidden; text-overflow: ellipsis; font: 400 .92rem/1.5 -apple-system,BlinkMacSystemFont,sans-serif; }
+button, .button, input::file-selector-button { background: white; border: 1px solid #c7c3bd; color: #22201d; padding: 10px 15px; border-radius: 7px; cursor: pointer; font: 650 .93rem/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; min-height: 44px; text-decoration: none; }
+input::file-selector-button { margin-right: 9px; padding-inline: 10px; }
+button.primary { background: #211f1b; color: white; border-color: #211f1b; }
+button:disabled { background: #eeede9; color: #6a6864; border-color: #dddcd8; cursor: not-allowed; }
+button:hover:not(:disabled), .button:hover, input::file-selector-button:hover { background: var(--rust); border-color: var(--rust); color: white; }
+.fine, details p, details li, #caution { color: var(--muted); font-size: .91rem; margin: 10px 0; }
+summary { cursor: pointer; font-weight: 650; padding: 10px 0; overflow-wrap: anywhere; }
+details[open] summary { color: var(--rust); }
+details ul { padding-left: 20px; }
+code { font-size: .88rem; overflow-wrap: anywhere; }
+.controls { margin-top: 14px; padding-top: 20px; border-top: 1px solid var(--border); }
+#progress:not(:empty), #error, #restore { padding: 15px; margin-top: 18px; background: #fff4e5; border-radius: 8px; color: #783708; }
+#error { color: #872218; background: #fff0ec; }
+#results { margin-top: 34px; scroll-margin-top: 16px; }
+#verdict { scroll-margin-top: 50px; }
+#numbers { grid-template-columns: repeat(4,minmax(0,1fr)); margin: 18px 0; }
+.metric { padding: 16px; background: white; border: 1px solid var(--border); border-radius: 10px; }
+.metric span { font-weight: 600; font-size: .85rem; color: var(--muted); }
+.metric b { display: block; font-size: 1.9rem; letter-spacing: -.035em; line-height: 1.2; margin-top: 6px; }
+.metric.urgent { background: #fff1e6; color: #913007; border-color: #f2c09f; }
+#groups details, #sources section { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 8px; overflow-wrap: anywhere; }
+#groups summary { font-size: 1rem; }
+#groups ul { padding: 0; list-style: none; }
+#groups li { padding: 8px 12px; background: #f7f6f3; border-radius: 6px; margin-block: 5px; }
+#restore p { margin-block: 0 12px; }
+#evidence { padding-block: 12px; }
+#sources code { display: block; color: var(--muted); }
+@media (max-width: 700px) {
+  .files { grid-template-columns: minmax(0,1fr); }
+  #numbers { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+  .controls .row { gap: 6px; }
+  .modes span { padding: 8px 10px; font-size: .86rem; }
+  .row > button { padding-inline: 10px; font-size: .89rem; }
+  .metric { padding: 12px; }
+  nav { gap: 12px; }
+  nav .button { padding: 10px; }
+}
+</style>
+</head>
+<body>
+  <header>
+    <div class="wrap mast">
+      <span class="logo"><svg aria-hidden="true" width="29" height="29" viewBox="0 0 30 30">
+        <path d="M1 26 9 12h5L6 26zm9 0L23 3h6L16 26zm11 0 5-9 4 9z" fill="#dc581a"/>
+      </svg>Attainly</span>
+      <nav id="online" aria-label="Attainly">
+        <a href="/app/">Back to app</a>
+        <a href="./agency.html">Agency pilot</a>
+        <a class="button" href="./handoff.html" download="Attainly-handoff.html">Save offline copy</a>
+      </nav>
+      <span id="offline" hidden>Offline copy</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <p class="tag">Client handoff</p>
+      <h1>What’s missing after the move?</h1>
+      <p>Find missing opt-outs, replies and delivery records before anyone resumes a campaign.</p>
+    </div>
+    <div class="panel">
+      <fieldset class="modes">
+        <legend>Choose a check</legend>
+        <label><input type="radio" name="mode" value="campaign" checked><span>Campaign history</span></label>
+        <label><input type="radio" name="mode" value="lists"><span>Opt-out lists</span></label>
+      </fieldset>
+      <p id="guide"></p>
+      <div id="series" class="row" hidden>
+        <a class="button" href="./agency.html">Check multiple exports</a>
+        <span class="fine">Keep every check in one agency review, starting with the first two exports.</span>
+      </div>
+      <div class="files">
+        <label><span id="first-title">Original campaign export</span>
+          <input type="file" id="original" accept=".json" aria-describedby="formats">
+        </label>
+        <label><span id="second-title">Newer export (optional)</span>
+          <input type="file" id="newer" accept=".json" aria-describedby="formats">
+        </label>
+      </div>
+      <p id="formats" class="fine"></p>
+      <details id="help">
+        <summary>How to prepare your files</summary>
+        <div id="history-guide">
+          <p>Open a campaign in Attainly and choose <strong>Export campaign</strong>. Save a copy before the handoff and another afterwards. Select the older JSON first. Both files must share a campaign ID.</p>
+          <p>One file checks the download and lists pending work. Two files also reveal missing IDs, missing opt-outs, changed addresses and changes to recorded meetings. The comparison covers the records in the files. It cannot discover replies that never reached Attainly.</p>
+        </div>
+        <div id="lists-guide" hidden>
+          <p>Select the original opt-outs and the destination’s opt-outs for the same scope. Choose complete exports without filters. A mailing list of active recipients is unsuitable.</p>
+          <ul>
+            <li>For a plain list, use a single column headed <code>email</code>, <code>Email Address</code> or <code>suppressed_email</code>. Every row counts as blocked.</li>
+            <li>Smartlead Inbox CSV requires <code>Lead Email</code> and <code>Is Unsubscribed</code>. Accepted flags are yes/no, true/false and 1/0. Other columns, including message bodies, are ignored.</li>
+            <li>For lemlist v2 variable CSV, include <code>_id, value, source, createdAt</code> with email addresses only. Handle contact-wide exclusions and other rules separately.</li>
+            <li>Attainly JSON contributes the opt-outs for this campaign only. Include other campaigns and workspace rules in a separate review.</li>
+          </ul>
+          <p>Use UTF-8 and comma separators. Match addresses after trimming and lowercasing. Plus tags and dots are preserved. Unsupported addresses and mixed domain, phone or profile rules stop the check. Reconcile them separately before resuming.</p>
+        </div>
+      </details>
+      <div class="row controls">
+        <div class="row">
+          <button id="run" class="primary" disabled>Check records</button>
+          <button id="clear">Clear files</button>
+        </div>
+        <span class="local">Runs on this device · No uploads or sends</span>
+      </div>
+      <div id="error" role="alert" hidden></div>
+      <p id="progress" role="status"></p>
+      <noscript>Enable JavaScript locally to check your files.</noscript>
+    </div>
+    <section id="results" aria-labelledby="verdict" hidden>
+      <div class="heading">
+        <div>
+          <p class="tag">Reconciliation</p>
+          <h2 id="verdict" tabindex="-1"></h2>
+        </div>
+        <button id="summary">Save summary</button>
+      </div>
+      <p id="caution"></p>
+      <div id="numbers"></div>
+      <div id="queue" class="panel" hidden>
+        <div class="heading">
+          <h3>Review list</h3>
+          <button id="download">Save private review list</button>
+        </div>
+        <div id="groups"></div>
+        <div id="restore" hidden>
+          <p>Keep these addresses blocked. Add missing blocks only to the destination’s suppression list. Preserve every export, including this destination, for a single agency review of the entire correction history.</p>
+          <button id="csv">Save missing opt-outs</button>
+          <p id="manual" hidden>Some addresses need manual review. Use the private list instead.</p>
+        </div>
+        <p class="fine">The private list and opt-out CSV contain sensitive records. The summary contains counts and file fingerprints only. Clearing files leaves saved downloads on your device.</p>
+      </div>
+      <details class="panel" id="evidence">
+        <summary>File details and checksums</summary>
+        <div id="sources"></div>
+      </details>
+      <p class="fine">The checker compares the files you selected. Checksums can detect damage. They cannot prove authorship, complete history, permission to contact anyone or delivery. No records were restored or changed.</p>
+    </section>
+  </main>
+  <script type="text/plain" id="processor">// Pure, local checks. Vite also embeds this module in the downloadable checker.
+// Keep the worker independent of React, accounts, provider clients and telemetry.
+const sections = ["campaign", "contacts", "suppressions", "jobs", "events", "replies", "meetings"];
+const maxBytes = 32 * 1024 * 1024;
+const encoder = new TextEncoder();
+const normalize = (s) => typeof s === "string" ? s.trim().toLowerCase() : "";
+const record = (v) => v && typeof v === "object" && !Array.isArray(v);
+const key = (id) => typeof id === "string" && id.trim().length > 0 && id.length <= 512;
+const ensure = (test, message) => { if (!test) throw new Error(message); };
+
+async function sha256(bytes) {
+  const raw = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(raw), (n) => n.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifySnapshot(text) {
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error("The JSON download is incomplete or unreadable."); }
+  ensure(data?.format === "attainly.campaign.v1", "Choose a campaign JSON export from Attainly.");
+  ensure(record(data.manifest) && Object.keys(data.manifest).length === sections.length, "Invalid section manifest.");
+  const maps = {};
+  const counts = {};
+  for (const name of sections) {
+    const rows = data[name];
+    const check = data.manifest[name];
+    ensure(Array.isArray(rows) && check?.rows === rows.length, "Row count mismatch in " + name + ".");
+    counts[name] = rows.length;
+    const index = new Map();
+    const serialized = [];
+    for (const row of rows) {
+      ensure(record(row), "Invalid row in " + name + ".");
+      const id = name === "suppressions" ? row.prospect_id : row.id;
+      ensure(key(id) && !index.has(id), "Missing or duplicate identifier in " + name + ".");
+      index.set(id, row);
+      // Attainly v1 exports flat rows with sorted keys, integral numbers and UTF-8.
+      ensure(Object.values(row).every((v) => v === null || typeof v === "string" ||
+        typeof v === "boolean" || Number.isSafeInteger(v)), "Unsupported row format in " + name + ".");
+      serialized.push(JSON.stringify(row, Object.keys(row).sort()) + "\n");
+    }
+    ensure(await sha256(encoder.encode(serialized.join(""))) === check.sha256, "Checksum mismatch in " + name + ".");
+    maps[name] = index;
+  }
+  ensure(counts.campaign === 1, "Expected a single campaign.");
+  const [campaign] = data.campaign;
+  if (campaign.exported_at != null) {
+    ensure(typeof campaign.exported_at === "string" && Number.isFinite(Date.parse(campaign.exported_at)),
+      "The campaign export date could not be read.");
+  }
+  const stops = new Set();
+  for (const name of ["suppressions", "jobs", "replies", "meetings"]) {
+    for (const row of data[name]) {
+      if (row.prospect_id == null && name === "jobs") continue;
+      const person = maps.contacts.get(row.prospect_id);
+      ensure(person, "Unlinked contact in " + name + ".");
+      if (name === "suppressions") {
+        const email = normalize(row.email);
+        ensure(email && email === normalize(person.email), "An opt-out does not match its contact.");
+        stops.add(email);
+      }
+    }
+  }
+  for (const p of data.contacts) {
+    ensure(p.email == null || typeof p.email === "string", "An address cannot be read.");
+    if (p.status === "unsubscribed") ensure(maps.suppressions.has(p.id), "An unsubscribed contact has no suppression row.");
+  }
+  return { maps, stops, campaign, summary: { type: "Attainly campaign", counts,
+    exportedAt: campaign.exported_at || null, distinctStops: stops.size, duplicates: counts.suppressions - stops.size } };
+}
+
+// Comma-delimited CSV with escaped quotes, embedded newlines, and CRLF, CR or LF.
+// Read one record at a time. Message bodies and names never enter the result.
+function* records(text) {
+  let row = [], value = "", quoted = false, closed = false;
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      ensure(c !== undefined, "Unclosed quote in CSV.");
+      if (c !== '"') value += c;
+      else if (text[i + 1] === '"') { value += '"'; i++; }
+      else { quoted = false; closed = true; }
+    } else if (c === "," || c === "\r" || c === "\n" || c === undefined) {
+      row.push(value);
+      ensure(row.length <= 256, "Too many columns. Export a smaller set of fields.");
+      value = "";
+      const blank = !closed && row.length === 1 && row[0] === "";
+      closed = false;
+      if (c !== ",") {
+        if (c === "\r" && text[i + 1] === "\n") i++;
+        if (!blank) yield row;
+        row = [];
+      }
+    } else if (c === '"') {
+      ensure(!value && !closed, "Unexpected quote in CSV.");
+      quoted = true;
+    } else {
+      ensure(!closed, "Unexpected text after a closing quote.");
+      value += c;
+    }
+    ensure(value.length <= 512 * 1024, "A CSV field exceeds 512 KiB. Export the address and unsubscribe columns only.");
+  }
+}
+
+// Intentionally conservative, including for values written to a spreadsheet.
+// Names, wildcards, phone numbers and domain-wide rules need a separate review.
+function supportedEmail(s) {
+  if (s.length > 254 || s.includes("..") || !/^[a-z0-9_][a-z0-9_.+%'!-]{0,63}@[a-z0-9.-]+$/i.test(s)) return false;
+  const [local, domain] = s.split("@");
+  return !local.endsWith(".") && domain.includes(".") &&
+    domain.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+}
+
+function suppressionCSV(addresses) {
+  ensure(addresses.every(supportedEmail), "Unsupported address for spreadsheet export.");
+  return ["suppressed_email", ...addresses].join("\r\n") + "\r\n";
+}
+
+function readList(text) {
+  const lines = records(text);
+  const header = lines.next().value?.map(normalize);
+  ensure(header && new Set(header).size === header.length, "Missing or duplicate CSV headings.");
+  const single = header.length === 1 && ["email", "email address", "suppressed_email"].includes(header[0]);
+  const smart = header.includes("lead email") && header.includes("is unsubscribed");
+  const lemlist = header.length === 4 && ["_id", "value", "source", "createdat"].every((n) => header.includes(n));
+  ensure(single || smart || lemlist, "Unsupported CSV headings. Use the documented format or a single email column of opt-outs.");
+  const emailIndex = single ? 0 : header.indexOf(smart ? "lead email" : "value");
+  const flagIndex = header.indexOf("is unsubscribed");
+  const stops = new Set();
+  let rows = 0, total = 0;
+  for (const row of lines) {
+    rows++;
+    const pos = " at CSV record " + (rows + 1) + ".";
+    ensure(rows <= 250000, "The list exceeds 250,000 rows. Split it into matching sets.");
+    ensure(row.length === header.length, "Wrong column count" + pos);
+    if (smart) {
+      const flag = normalize(row[flagIndex]);
+      if (["no", "0", "false"].includes(flag)) continue;
+      ensure(["yes", "1", "true"].includes(flag), "Unknown unsubscribe flag" + pos);
+    }
+    const email = normalize(row[emailIndex]);
+    ensure(supportedEmail(email), "Unsupported email or non-email rule" + pos + " Review these rules separately.");
+    stops.add(email);
+    total++;
+  }
+  ensure(rows, "The CSV is empty. Export the complete list before comparing.");
+  const type = single ? "Email opt-outs" : smart ? "Smartlead unsubscribe flags" : "lemlist email variables";
+  return { stops, summary: { type, counts: { rows, suppressions: total }, distinctStops: stops.size,
+    duplicates: total - stops.size } };
+}
+
+// Locally selected exports arrive as transferred bytes. Node callers and
+// previews can also pass a File. No File reads are required inside WebKit workers.
+async function fileBytes(file) {
+  const data = file.buffer instanceof ArrayBuffer ? file.buffer : await file.arrayBuffer();
+  ensure(data.byteLength === file.size, "A selected file changed. Choose the original again.");
+  return data;
+}
+
+async function load(file, mode) {
+  ensure(file?.size && file.size <= maxBytes, "Use a non-empty file up to 32 MiB.");
+  const bytes = await fileBytes(file);
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch { throw new Error("Choose an export encoded as UTF-8."); }
+  const parsed = mode === "lists" && /\.csv$/i.test(file.name) ? readList(text) : await verifySnapshot(text);
+  parsed.summary.sha256 = await sha256(bytes);
+  return parsed;
+}
+
+const labels = {
+  missing_stop: "Keep blocked. Reconcile this address with the destination opt-out list.",
+  delivery_unknown: "Check the original mailbox and provider receipt before any retry.",
+  delivery_review: "Review the unmatched delivery report in the original mailbox.",
+  missing_reply: "Locate the reply in the original mailbox and assign an owner.",
+  changed_reply: "Check the reply history before treating this conversation as open.",
+  missing_meeting: "Reconcile the missing meeting with the calendar owner.",
+  changed_meeting: "Confirm the meeting time and outcome with the calendar owner.",
+  changed_address: "Check the changed address and its permissions with the record owner.",
+  missing_contact: "Confirm the removal or deletion with the account owner.",
+  missing_job: "Check the missing job against the original activity. Do not replay it.",
+  changed_job: "Reconcile earlier delivery evidence with the provider before a retry.",
+  missing_event: "Check the original activity log for this missing event.",
+  changed_event: "Review the conflicting history with the original account owner.",
+  open_reply: "Assign a reviewer to check the original conversation and permission.",
+};
+
+function campaignActions(earlier, later, stops, add) {
+  const current = (later || earlier).maps;
+  const source = earlier.maps;
+  const changed = new Set();
+  const unresolved = new Set();
+  if (later) {
+    ensure(earlier.campaign.id === later.campaign.id, "Use two exports of the same campaign. Compare opt-out lists for a move between campaigns.");
+    const a = earlier.summary.exportedAt, b = later.summary.exportedAt;
+    if (a && b) ensure(Date.parse(b) >= Date.parse(a), "The second file was exported earlier. Switch the files.");
+    for (const [id, person] of source.contacts) {
+      const now = current.contacts.get(id);
+      if (!now) add("missing_contact", id, id);
+      else if (normalize(person.email) !== normalize(now.email)) { changed.add(id); add("changed_address", id, id); }
+    }
+    for (const name of ["replies", "meetings", "jobs", "events"]) {
+      const kind = name === "replies" ? "reply" : name.slice(0, -1);
+      for (const [id, row] of source[name]) {
+        const next = current[name].get(id);
+        const oldContact = row.prospect_id;
+        if (!next) { add("missing_" + kind, id, oldContact, row.status || row.state || row.kind); continue; }
+        const changedLink = next.prospect_id !== oldContact;
+        const changedReply = name === "replies" && ["sent", "discarded"].includes(row.status) && row.status !== next.status;
+        const changedMeeting = name === "meetings" && (row.status !== next.status || row.scheduled_for !== next.scheduled_for);
+        const changedJob = name === "jobs" && ((row.provider_outcome === "accepted" && next.provider_outcome !== "accepted") ||
+          (row.reported_sent === true && next.reported_sent !== true));
+        const changedEvent = name === "events" && (row.kind !== next.kind || row.job_id !== next.job_id || row.occurred_at !== next.occurred_at);
+        if (changedLink || changedReply || changedMeeting || changedJob || changedEvent) {
+          add("changed_" + kind, id, oldContact, row.status || row.state || row.kind);
+          if (name === "replies" || name === "jobs") unresolved.add(next.prospect_id);
+        }
+      }
+    }
+  }
+  for (const [id, job] of current.jobs) {
+    if (["running", "delivery_unknown"].includes(job.state) || ["running", "unknown"].includes(job.provider_outcome)) {
+      add("delivery_unknown", id, job.prospect_id);
+      unresolved.add(job.prospect_id);
+    }
+  }
+  for (const [id, p] of current.contacts) if (p.status === "delivery_review") add("delivery_review", id, id);
+  for (const [id, reply] of current.replies) {
+    const p = current.contacts.get(reply.prospect_id);
+    if (["pending", "approved"].includes(reply.status) && !stops.has(normalize(p.email)) &&
+        !changed.has(p.id) && !unresolved.has(p.id) &&
+        !["unsubscribed", "dead", "bounced", "delivery_review"].includes(p.status)) {
+      add("open_reply", id, p.id, reply.received_at);
+    }
+  }
+}
+
+async function inspectFiles(mode, before, after) {
+  ensure(globalThis.crypto?.subtle, "This browser cannot verify files here. Use a supported secure browser or the saved offline checker.");
+  ensure(mode === "campaign" || mode === "lists", "Choose a check.");
+  if (mode === "lists") ensure(before && after, "Choose both opt-out exports.");
+  const files = [];
+  for (const file of [before, after].filter(Boolean)) {
+    try { files.push(await load(file, mode)); }
+    catch (err) { throw new Error((files.length ? "Second file. " : "First file. ") + err.message); }
+  }
+  const [a, b] = files;
+  ensure(a, "Choose an original export.");
+  const known = new Set([...a.stops, ...(b?.stops || [])]);
+  const missingStops = b ? [...a.stops].filter((v) => !b.stops.has(v)).sort() : [];
+  const actions = [];
+  const add = (kind, ref, contactId, previous) => {
+    const current = (b || a).maps?.contacts.get(contactId);
+    const original = a.maps?.contacts.get(contactId);
+    const recipient = kind.startsWith("missing_") || kind === "changed_address" ? original : current;
+    actions.push({ kind, ref, contactId: contactId || null, email: recipient?.email || null, previous: previous || null });
+  };
+  for (const address of missingStops) add("missing_stop", address);
+  if (mode === "campaign") campaignActions(a, b, known, add);
+  const counts = {};
+  for (const { kind } of actions) counts[kind] = (counts[kind] || 0) + 1;
+  return { mode, sameFile: Boolean(b && a.summary.sha256 === b.summary.sha256),
+    files: files.map((item) => item.summary), counts, actions, missingStops, knownStops: known.size,
+    descriptions: Object.fromEntries(Object.keys(counts).map((kind) => [kind, labels[kind]])),
+    canExportStops: missingStops.length > 0 && missingStops.every(supportedEmail) };
+}
+
+if (typeof WorkerGlobalScope !== "undefined") {
+  self.onmessage = async ({ data }) => {
+    try {
+      const result = await inspectFiles(data.mode, data.before, data.after);
+      self.postMessage({ result, csv: result.canExportStops ? suppressionCSV(result.missingStops) : null });
+    } catch (error) {
+      self.postMessage({ error: error.message });
+    }
+  };
+}
+</script>
+  <script>"use strict";
+
+const el = (id) => document.getElementById(id);
+const mode = () => document.querySelector('input[name="mode"]:checked').value;
+const format = (n) => n.toLocaleString("en-US");
+const make = (tag, value) => {
+  const node = document.createElement(tag);
+  if (value != null) node.textContent = value;
+  return node;
+};
+const titles = {
+  missing_stop: "Opt-outs missing from the destination",
+  delivery_unknown: "Delivery unconfirmed",
+  delivery_review: "Unmatched delivery reports",
+  missing_reply: "Missing replies",
+  changed_reply: "Conflicting reply records",
+  missing_meeting: "Missing meetings",
+  changed_meeting: "Changed meetings",
+  changed_address: "Changed addresses",
+  missing_contact: "Missing contacts",
+  missing_job: "Missing jobs",
+  changed_job: "Conflicting job history",
+  missing_event: "Missing activity",
+  changed_event: "Conflicting events",
+  open_reply: "Replies awaiting review",
+};
+
+let worker, workerURL, downloads;
+const online = location.protocol === "https:" || location.protocol === "http:";
+el("online").hidden = !online;
+el("offline").hidden = online;
+const limit = "Earlier files are excluded. Keep all exports together for a multi-step review.";
+
+function stopWorker() {
+  worker?.terminate();
+  if (workerURL) URL.revokeObjectURL(workerURL);
+  workerURL = worker = null;
+}
+
+function reset(clearFiles) {
+  stopWorker();
+  downloads = null;
+  const lists = mode() === "lists";
+  for (const input of [el("original"), el("newer")]) {
+    if (clearFiles) input.value = "";
+    input.accept = lists ? ".csv,.json" : ".json";
+  }
+  el("first-title").textContent = lists ? "Original opt-outs" : "Original campaign export";
+  el("second-title").textContent = lists ? "Destination opt-outs" : "Newer export (optional)";
+  el("guide").textContent = lists
+    ? "Compare two opt-out lists for one client. Every row in a single-column file counts as blocked. " + limit
+    : "Check up to two exports of one campaign for pending work. " + limit;
+  el("series").hidden = !online;
+  el("formats").textContent = (lists
+    ? "Opt-out CSV, Smartlead Inbox CSV, lemlist email variable CSV or Attainly campaign JSON."
+    : "Attainly campaign JSON only.") + " Up to 32 MiB per file.";
+  el("history-guide").hidden = lists;
+  el("lists-guide").hidden = !lists;
+  if (clearFiles) el("help").open = false;
+  el("results").hidden = true;
+  for (const id of ["numbers", "groups", "sources", "error", "progress"]) el(id).replaceChildren();
+  el("error").hidden = true;
+  el("evidence").open = false;
+  el("run").textContent = lists ? "Compare opt-outs" : "Check records";
+  el("run").disabled = !el("original").files.length || (lists && !el("newer").files.length);
+}
+
+function metric(label, value, urgent = false) {
+  const box = make("div");
+  box.className = "metric" + (urgent ? " urgent" : "");
+  box.append(make("span", label), make("b", value === null ? "—" : format(value)));
+  el("numbers").append(box);
+}
+
+function render(payload) {
+  const { result, csv } = payload;
+  const { files, mode, actions, counts, knownStops, missingStops, descriptions, sameFile } = result;
+  const comparing = files.length === 2;
+  const current = files.at(-1);
+  const summary = {
+    format: "attainly.handoff.summary.v1", checkedAt: new Date().toISOString(), mode,
+    files, sameFile, knownStops, counts, reviewItems: actions.length,
+    comparison: comparing ? "original_to_destination" : "single_snapshot",
+    limitation: limit + " File checks only. No proof of source completeness, permission or delivery.",
+  };
+  downloads = { summary, private: { ...summary, format: "attainly.handoff.review.v1", descriptions, actions }, csv };
+  const n = actions.length;
+  const title = n ? format(n) + (n === 1 ? " item needs review" : " items need review")
+    : comparing ? "No gaps detected in these records" : "No pending items detected";
+  el("verdict").textContent = sameFile ? "Both files are identical" : title;
+  const notes = [limit];
+  const destinationOnly = comparing ? knownStops - files[0].distinctStops : 0;
+  if (destinationOnly) {
+    notes.unshift(format(destinationOnly) + (destinationOnly === 1 ? " opt-out appears" : " opt-outs appear") +
+      " only at the destination. Preserve " + (destinationOnly === 1 ? "it" : "them") + " during any repair.");
+  }
+  if (sameFile) notes.push("Select an independent destination export to check the handoff.");
+  else if (mode === "campaign" && comparing && files.some((f) => !f.exportedAt)) {
+    notes.push("An export date is unavailable. Confirm the file order yourself.");
+  }
+  if (mode === "campaign") {
+    notes.push(comparing ? "Both manifests matched. Changes may be intentional."
+      : "Manifest matched. Add a second file to check for lost records.");
+  } else notes.push("Only email opt-outs were compared. Check domain rules and wider contact restrictions separately.");
+  notes.push("This result never authorizes sending.");
+  el("caution").textContent = notes.join(" ");
+  if (mode === "lists") {
+    metric("Original opt-outs", files[0].distinctStops);
+    metric("Destination opt-outs", current.distinctStops);
+    metric("Missing opt-outs", missingStops.length, missingStops.length > 0);
+    metric("Repeated rows", files[0].duplicates + current.duplicates);
+  } else {
+    metric("Contacts", current.counts.contacts);
+    metric("Known opt-outs", knownStops);
+    metric("Missing opt-outs", comparing ? missingStops.length : null, missingStops.length > 0);
+    metric("Open replies", counts.open_reply || 0, Boolean(counts.open_reply));
+  }
+  el("queue").hidden = n === 0;
+  el("restore").hidden = missingStops.length === 0;
+  el("manual").hidden = Boolean(csv);
+  el("csv").hidden = !csv;
+  for (const [kind, label] of Object.entries(titles)) {
+    if (!counts[kind]) continue;
+    const details = make("details");
+    details.open = el("groups").childElementCount === 0;
+    details.append(make("summary", label + " (" + format(counts[kind]) + ")"), make("p", descriptions[kind]));
+    const list = make("ul");
+    let visible = 0;
+    for (const row of actions) {
+      if (row.kind !== kind) continue;
+      const ref = [row.email, row.ref, !row.email && row.contactId !== row.ref && row.contactId, row.previous].filter(Boolean).join(" · ");
+      list.append(make("li", ref));
+      if (++visible === 10) break;
+    }
+    details.append(list);
+    if (counts[kind] > visible) details.append(make("p", "First 10 shown. Save the private list for all items."));
+    el("groups").append(details);
+  }
+  files.forEach((source, index) => {
+    const section = make("section");
+    section.append(make("strong", (index ? "Second" : "First") + " file · " + source.type));
+    if (source.exportedAt) section.append(make("p", "Exported " + new Date(source.exportedAt).toLocaleString()));
+    section.append(make("p", Object.entries(source.counts).map(([name, n]) => format(n) + " " + name).join(" · ")));
+    section.append(make("code", "SHA-256 " + source.sha256));
+    el("sources").append(section);
+  });
+  el("progress").textContent = "";
+  el("results").hidden = false;
+  el("verdict").focus({ preventScroll: true });
+  el("results").scrollIntoView({ block: "start" });
+}
+
+function fail(message) {
+  reset(false);
+  el("error").textContent = message;
+  el("error").hidden = false;
+}
+
+async function check() {
+  reset(false);
+  if (el("run").disabled) return;
+  el("run").disabled = true;
+  el("progress").textContent = "Checking files on this device…";
+  try {
+    const source = new Blob([el("processor").textContent], { type: "text/javascript" });
+    workerURL = URL.createObjectURL(source);
+    const current = worker = new Worker(workerURL);
+    current.onmessage = ({ data }) => {
+      if (worker !== current) return;
+      stopWorker();
+      if (data.error) { fail(data.error); return; }
+      try { render(data); }
+      catch { fail("Couldn’t display all results. Check the exports and try again."); }
+      el("run").disabled = false;
+    };
+    current.onerror = () => {
+      if (worker === current) fail("The local checker stopped. Try a current browser or a smaller export.");
+    };
+    const files = [el("original").files[0], el("newer").files[0]].filter(Boolean);
+    if (files.some(f => !f.size || f.size > 32 * 1024 * 1024)) {
+      fail("Use nonempty files up to 32 MiB each.");
+      return;
+    }
+    let selected;
+    try {
+      selected = await Promise.all(files.map(async f => ({ name:f.name, size:f.size, buffer:await f.arrayBuffer() })));
+    } catch {
+      if (current === worker) fail("Could not read the selected files. Choose them again.");
+      return;
+    }
+    if (current !== worker) return;
+    const [before, after] = selected;
+    current.postMessage({ mode: mode(), before, after }, selected.map(f => f.buffer));
+  } catch { fail("The checker needs a browser that supports local workers. No data was uploaded."); }
+}
+
+function save(kind) {
+  if (!downloads?.[kind]) return;
+  const csv = kind === "csv";
+  const file = new Blob([csv ? downloads[kind] : JSON.stringify(downloads[kind], null, 2)], {
+    type: csv ? "text/csv;charset=utf-8" : "application/json",
+  });
+  const link = make("a");
+  link.download = csv ? "DO-NOT-CONTACT-missing-opt-outs.csv" : "attainly-handoff-" + kind + ".json";
+  const url = URL.createObjectURL(file);
+  link.href = url;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+for (const input of document.querySelectorAll('input[name="mode"]')) input.onchange = () => reset(true);
+el("original").onchange = el("newer").onchange = () => reset(false);
+el("clear").onclick = () => { reset(true); el("original").focus(); };
+el("run").onclick = check;
+el("summary").onclick = () => save("summary");
+el("download").onclick = () => save("private");
+el("csv").onclick = () => save("csv");
+window.addEventListener("pagehide", () => reset(true));
+reset(true);
+</script>
+</body>
+</html>

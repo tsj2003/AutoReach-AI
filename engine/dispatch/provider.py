@@ -17,9 +17,9 @@ from typing import Any, Callable, Optional
 from engine.adapters.db_token_store import DbTokenStore
 from engine.adapters.email_gmail_real import GmailMailer, RealGmailSendAdapter
 from engine.adapters.gmail_token_store import MISSING_REFRESH_TOKEN_ERROR
-from engine.debug_agent import agent_debug
 from engine.core.types import Job, JobKind
 from engine.runtime.contexts import DefaultAdapterContext
+from engine.runtime.results import AdapterResultData
 
 logger = logging.getLogger(__name__)
 
@@ -43,28 +43,25 @@ class SMTPProvider:
         self._dry_run = dry_run
 
     async def send_email(self, *, mailbox_id: str, payload: dict[str, Any]) -> bool:
-        """Send one email payload through the selected mailbox.
+        result = await self.deliver(mailbox_id=mailbox_id, payload=payload)
+        return result.succeeded and result.output.get("sent") is True and not result.output.get("dry_run")
 
-        When no storage dependencies are injected, this remains a harmless
-        in-memory success path for existing contract tests. Production callers
-        inject store/events/ledger and get the real Gmail adapter path.
-        """
-
+    async def deliver(self, *, mailbox_id: str, payload: dict[str, Any]) -> AdapterResultData:
+        """Return an explicit acceptance, preview, provider failure or unresolved outcome."""
         if self._store is None or self._events is None or self._ledger is None:
-            return True
+            return AdapterResultData.fail("Mail storage, event log and cost ledger are required.")
 
         mailbox = self._store.get_mailbox(mailbox_id)
-        if mailbox is None:
-            logger.warning("dispatch skipped: mailbox not found mailbox_id=%s", mailbox_id)
-            return False
-        if getattr(mailbox, "status", "") == "revoked":
-            logger.warning("dispatch skipped: mailbox revoked mailbox_id=%s", mailbox_id)
-            return False
+        if mailbox is None or getattr(mailbox, "status", "") not in {"active", "warming"}:
+            return AdapterResultData.fail("Mailbox is unavailable.")
+        provider = getattr(mailbox, "provider", "gmail")
+        if isinstance(provider, str) and provider != "gmail":
+            return AdapterResultData.fail("Only Gmail is currently supported.")
 
         normalized = self._normalize_payload(payload)
         if not normalized.get("to_email"):
             logger.warning("dispatch skipped: missing recipient mailbox_id=%s", mailbox_id)
-            return False
+            return AdapterResultData.fail("Missing recipient.")
 
         dry_run = self._dry_run
         if dry_run is None:
@@ -100,44 +97,17 @@ class SMTPProvider:
                 reason = MISSING_REFRESH_TOKEN_ERROR
             else:
                 reason = f"gmail send failed ({type(exc).__name__})"
-            agent_debug(
-                "C",
-                "provider.py:send_email",
-                "dispatch adapter raised",
-                {
-                    "mailbox_id": mailbox_id,
-                    "exc_type": type(exc).__name__,
-                    "refresh_token_in_error": "refresh_token" in detail.lower(),
-                    "reason": reason[:160],
-                },
-            )
             self._record_mailbox_error(mailbox_id, reason)
-            return False
+            return AdapterResultData.fail(reason, delivery_unknown=True)
 
         if not result.succeeded:
-            logger.warning(
-                "dispatch failed mailbox_id=%s error=%s",
-                mailbox_id,
-                result.error,
-            )
-            agent_debug(
-                "C",
-                "provider.py:send_email",
-                "dispatch failed",
-                {
-                    "mailbox_id": mailbox_id,
-                    "error": str(result.error or "")[:160],
-                    "refresh_token_in_error": "refresh_token" in str(result.error or "").lower(),
-                },
-            )
-            self._record_mailbox_error(
-                mailbox_id, result.error or "email dispatch failed through selected mailbox"
-            )
-            return False
-
-        output = dict(result.output or {})
-        return bool(output.get("sent", True)) and not bool(output.get("dry_run", False))
-
+            if not result.output.get("policy_blocked"):
+                self._record_mailbox_error(mailbox_id, result.error or "Mailbox send failed.")
+            if job.not_before:
+                result.output["not_before"] = job.not_before.isoformat()
+        elif result.output.get("sent") is not True and not result.output.get("dry_run"):
+            return AdapterResultData.fail("Provider did not confirm acceptance.", delivery_unknown=True)
+        return result
 
     def _record_mailbox_error(self, mailbox_id: str, reason: str) -> None:
         if self._store is None or not hasattr(self._store, "update_mailbox_status"):

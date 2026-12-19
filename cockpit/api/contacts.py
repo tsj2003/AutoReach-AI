@@ -9,13 +9,19 @@ GET    /api/contacts/{id}
 
 from __future__ import annotations
 
-import io
+import csv
+import secrets
+import sqlite3
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
+from sqlalchemy.exc import OperationalError
 
-from cockpit.api.deps import get_csv_ingest, get_current_user, get_ops, get_store
+from engine.policies import get_plan_limits
+from engine.storage.sqlite import ProspectLimitExceeded
+
+from cockpit.api.deps import get_csv_ingest, get_current_user, get_store
 from engine.auth import CurrentUser
 
 router = APIRouter(prefix="/api/contacts", tags=["contacts"])
@@ -38,13 +44,12 @@ def contacts_summary(
     eng = store.get_engagement(campaign_id, tenant_id=current_user.tenant_id)
     if not eng:
         raise HTTPException(404, "Campaign not found")
-    prospects = list(store.list_prospects(campaign_id, limit=100_000))
-    with_email = sum(1 for p in prospects if str(p.email or "").strip())
+    total, with_email = store.prospect_counts(campaign_id)
     discovery = dict((getattr(eng, "metadata", {}) or {}).get("people_discovery") or {})
     return {
-        "total": len(prospects),
+        "total": total,
         "with_email": with_email,
-        "without_email": len(prospects) - with_email,
+        "without_email": total - with_email,
         "people_discovery": discovery,
     }
 
@@ -55,6 +60,16 @@ def _prospect_to_dict(p):
     research = p.research if isinstance(p.research, dict) else {}
     enrichment = research.get("enrichment") if isinstance(research.get("enrichment"), dict) else {}
     enr_fields = enrichment.get("fields") if isinstance(enrichment.get("fields"), dict) else {}
+    # Older phone enrichments synthesized direct dials. Do not expose those legacy
+    # numbers without source records or overwrite the raw import during a read.
+    phone_enrichment = research.get("phone_enrichment") or {}
+    phone_fields = (phone_enrichment.get("fields") or {}) if isinstance(phone_enrichment, dict) else {}
+    if not phone_enrichment:
+        phone_fields = research
+    verified_address = (enr_fields.get("email") or "").strip().lower()
+    email_status = "unknown"
+    if verified_address and verified_address == (p.email or "").strip().lower():
+        email_status = enrichment.get("verification_status") or "unknown"
     signals = list(research.get("signals") or [])
     stack = research.get("signal_stack") if isinstance(research.get("signal_stack"), dict) else None
     if not signals and stack and isinstance(stack.get("evidence"), list):
@@ -73,9 +88,11 @@ def _prospect_to_dict(p):
         "id": p.id, "engagement_id": p.engagement_id, "email": p.email,
         "email_2": research.get("email_2") or enr_fields.get("email_2"),
         "email_3": research.get("email_3") or enr_fields.get("email_3"),
-        "phone": research.get("phone") or enr_fields.get("phone"),
-        "phone_2": research.get("phone_2") or enr_fields.get("phone_2"),
-        "phone_3": research.get("phone_3") or enr_fields.get("phone_3"),
+        "phone": phone_fields.get("phone") or enr_fields.get("phone") or (p.raw or {}).get("phone"),
+        "phone_2": phone_fields.get("phone_2") or enr_fields.get("phone_2"),
+        "phone_3": phone_fields.get("phone_3") or enr_fields.get("phone_3"),
+        "email_verification": email_status,
+        "email_provider": enrichment.get("provider_used") if email_status != "unknown" else None,
         "full_name": p.full_name, "company": p.company, "title": p.title,
         "linkedin_url": research.get("linkedin_url") or (p.raw or {}).get("linkedin_url"),
         "location": research.get("location") or (p.raw or {}).get("location"),
@@ -84,7 +101,7 @@ def _prospect_to_dict(p):
         "reject_reason": research.get("reject_reason"),
         "reject_notes": research.get("reject_notes"),
         "bounced": bool(research.get("bounced", False)),
-        "unsubscribed": bool(research.get("unsubscribed", False)),
+        "unsubscribed": p.status == "unsubscribed" or bool(research.get("unsubscribed", False)),
         "red_listed": bool(research.get("red_listed", False)),
         "blocked": bool(research.get("blocked", False)),
         "company_blocked": bool(research.get("company_blocked", False)),
@@ -109,7 +126,7 @@ def _prospect_to_dict(p):
 def list_contacts(
     campaign_id: str,
     cursor: Optional[str] = Query(default=None),
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     status: Optional[str] = Query(default=None),
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
@@ -121,7 +138,7 @@ def list_contacts(
         campaign_id,
         cursor=cursor,
         limit=limit,
-        tenant_id=None,  # M10: tenant_id filter not required for cursor list
+        status=status,
     )
     return {
         "data": [_prospect_to_dict(p) for p in items],
@@ -135,51 +152,42 @@ def create_contact(
     body: ContactCreate,
     current_user: CurrentUser = Depends(get_current_user),
     store=Depends(get_store),
-    ops=Depends(get_ops),
 ):
     if not store.get_engagement(body.campaign_id, tenant_id=current_user.tenant_id):
         raise HTTPException(404, "Campaign not found")
-    from engine.policies import assert_under_lead_cap
+    from engine.core.types import Account, Prospect
+    from engine.services.accounts import account_id_for, normalize_company_domain
+    from engine.services.csv_ingest import EMAIL_RE
 
-    assert_under_lead_cap(
-        store, tenant_id=current_user.tenant_id, plan=current_user.plan, delta=1,
+    email = body.email.strip().lower()
+    if not EMAIL_RE.fullmatch(email):
+        raise HTTPException(422, "Enter a valid email address.")
+    domain = normalize_company_domain(body.company) or normalize_company_domain(email.rpartition("@")[2])
+    account = None
+    research = {}
+    if domain:
+        identity = dict(tenant_id=current_user.tenant_id, engagement_id=body.campaign_id,
+                        company_domain=domain)
+        account = Account(id=account_id_for(**identity), company_name=body.company, **identity)
+        research = {"account_id": account.id, "company_domain": account.company_domain}
+    prospect = Prospect(
+        id=f"p_{secrets.token_hex(12)}", engagement_id=body.campaign_id, email=email,
+        full_name=body.full_name, company=body.company, title=body.title, research=research,
     )
-    from engine.services.accounts import normalize_company_domain, upsert_account
-
-    domain = normalize_company_domain(body.company) or (
-        body.email.split("@", 1)[1] if body.email and "@" in body.email else None
-    )
-    account = upsert_account(
-        store,
-        tenant_id=current_user.tenant_id,
-        engagement_id=body.campaign_id,
-        company_domain=domain or "",
-        company_name=body.company,
-    )
-    p = ops.add_prospect(
-        engagement_id=body.campaign_id,
-        email=body.email.strip().lower(),
-        full_name=body.full_name,
-        company=body.company,
-        title=body.title,
-    )
-    if account is not None:
-        from engine.core.types import Prospect
-        research = dict(p.research or {})
-        research["account_id"] = account.id
-        research["company_domain"] = account.company_domain
-        p = Prospect(
-            id=p.id, engagement_id=p.engagement_id, email=p.email,
-            full_name=p.full_name, company=p.company, title=p.title,
-            raw=dict(p.raw or {}), research=research, status=p.status,
-            created_at=p.created_at,
+    try:
+        created = store.import_prospects(
+            body.campaign_id, [prospect], account=account,
+            max_total=get_plan_limits(current_user.plan).max_leads_total,
         )
-        store.save_prospect(p, tenant_id=current_user.tenant_id)
-    return _prospect_to_dict(p)
+    except ProspectLimitExceeded as exc:
+        raise HTTPException(403, str(exc)) from exc
+    if not created:
+        raise HTTPException(409, "This email address is already in the campaign.")
+    return _prospect_to_dict(store.get_prospect(prospect.id))
 
 
 @router.post("/upload")
-async def upload_contacts(
+def upload_contacts(
     campaign_id: str,
     file: UploadFile = File(...),
     current_user: CurrentUser = Depends(get_current_user),
@@ -189,24 +197,29 @@ async def upload_contacts(
     if not store.get_engagement(campaign_id, tenant_id=current_user.tenant_id):
         raise HTTPException(404, "Campaign not found")
 
-    raw = await file.read()
+    # Keep CSV parsing and synchronous SQL off the ASGI event loop.
+    raw = file.file.read()
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("latin-1", errors="replace")
 
-    # Soft pre-check: row count upper-bounds new leads; empty lines inflate slightly.
-    approx_rows = max(0, len([ln for ln in text.splitlines() if ln.strip()]) - 1)
-    from engine.policies import assert_under_lead_cap
-
-    assert_under_lead_cap(
-        store,
-        tenant_id=current_user.tenant_id,
-        plan=current_user.plan,
-        delta=max(1, approx_rows),
-    )
-
-    result = csv_ingest.ingest_text(engagement_id=campaign_id, text=text)
+    try:
+        result = csv_ingest.ingest_text(
+            engagement_id=campaign_id, text=text,
+            max_total=get_plan_limits(current_user.plan).max_leads_total,
+        )
+    except ProspectLimitExceeded as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except csv.Error as exc:
+        raise HTTPException(422, f"Cannot read this CSV: {exc}") from exc
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise HTTPException(503, "Import paused because the database is busy. Retry the file.",
+                                headers={"Retry-After": "5"}) from exc
+        raise
+    if result.errors:
+        raise HTTPException(422, " ".join(result.errors))
     return {
         "total_rows": result.total_rows,
         "loaded": result.loaded,

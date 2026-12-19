@@ -1,41 +1,17 @@
-"""
-GmailReplyDetector — pulls new replies for an Engagement and lands them in the
-cockpit triage queue.
+"""Gmail reply intake for known campaign threads.
 
-Pipeline
---------
-1. Iterate prospects whose status is in {sent, replied, contacted} and whose
-   most-recent EMAIL_SENT event has a `gmail_thread_id`. (We only know to
-   look in Gmail if we sent through Gmail, not the console adapter.)
-2. For each, ask Gmail for messages in that thread newer than our last seen.
-3. Skip messages from us; keep messages from anyone else.
-4. Skip if we've already recorded this Gmail message_id (dedupe via
-   `Reply.external_message_id`).
-5. Classify with `engine.llm.classifier.classify_and_draft`.
-6. If classification is `auto`, push `Prospect.next_send_after` out 5 days
-   (so the sequence doesn't keep poking an out-of-office).
-7. Otherwise, call `OperationsService.record_reply` — same code path as the
-   manual cockpit form. The reply lands in the operator's queue.
-8. Debit cost ledger for the LLM call.
-
-Idempotency
------------
-Safe to run repeatedly. Duplicate Gmail message ids are filtered via the
-existing `Reply.external_message_id` unique lookup. A reply seen twice does
-not double-record.
-
-Failure tolerance
------------------
-* Gmail token invalid -> emits gmail.token_invalid + returns gracefully.
-* Gemini unavailable  -> reply still recorded with classification='objection'
-                         and fallback_used=True. The operator sees a yellow flag.
-* Per-prospect errors are logged and don't stop the run.
+Fetch headers first, then read an unseen inbound message when its body is
+absent. Bind outcomes to their originating mailbox. Local suppression and
+automated responses run even when AI is disabled. A model may draft for
+review, but receipt of a message is never permission to send.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from dataclasses import dataclass, field
+from email.utils import parseaddr
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Optional
 
@@ -48,16 +24,17 @@ from engine.adapters.gmail_token_store import (
 )
 from engine.core.protocols import CostLedger, EventSink, Store
 from engine.core.types import (
-    CostEntry,
     Event,
     EventKind,
 )
-from engine.llm.classifier import ClassificationResult, classify_and_draft
+from engine.llm.classifier import classify_and_draft
 from engine.llm.gemini import GeminiClient
-from engine.services.bounce_detector import extract_failed_recipient, is_bounce_message
+from engine.llm.metering import metered_draft
+from engine.services.bounce_detector import extract_failed_recipient
+from engine.services.inbound import address, delivery_status, header as _header, local_classification, visible_reply
 from engine.services.operations import OperationsService
 from engine.services.reply_actions import ReplyActionExecutor
-from engine.services.reply_sender import build_reply_send_fn
+from engine.signals.feature_flags import is_reply_ai_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -76,8 +53,8 @@ class ReplyDetectionResult:
     llm_cost_cents: int = 0
     token_invalid: bool = False
     bounces_detected: int = 0
-
-
+    orphaned: int = 0
+    local_decisions: int = 0
 
 
 def _proposed_calendar_slots(store, engagement_id: str) -> str:
@@ -97,6 +74,7 @@ def _proposed_calendar_slots(store, engagement_id: str) -> str:
         return format_slots_for_reply(slots)
     except Exception:
         return ""
+
 
 class GmailReplyDetector:
     """
@@ -206,42 +184,16 @@ class GmailReplyDetector:
         return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
     def _iter_candidate_prospects(self, engagement_id: str, *, limit: int):
-        """
-        Yield (Prospect, gmail_thread_id) pairs for prospects worth polling:
-        those we've sent to (have a thread id from a EMAIL_SENT event), and
-        whose status hasn't already terminated the sequence.
-
-        We iterate per-status to keep DB pressure small; an Engagement with
-        10k contacted prospects shouldn't hit this in one pass without paging.
-        """
-        active_statuses = ("contacted", "sent", "new", "replied")
-        seen = set()
-        for status in active_statuses:
-            for prospect in self._store.list_prospects(engagement_id, status=status, limit=limit):
-                if prospect.id in seen or not prospect.email:
-                    continue
-                seen.add(prospect.id)
-                if prospect.status in ("unsubscribed", "booked"):
-                    continue
-                thread_id = self._latest_thread_id_for(prospect.id)
-                if thread_id is None:
-                    continue
-                yield prospect, thread_id
-
-    def _latest_thread_id_for(self, prospect_id: str) -> Optional[str]:
-        """Find the most recent EMAIL_SENT event's gmail_thread_id for a prospect."""
-        # Listing by prospect requires scanning recent events; engagements have
-        # bounded volume so list_recent(limit=500) is plenty for now.
-        for ev in self._events.list_recent(limit=500):
-            if (
-                ev.kind == EventKind.EMAIL_SENT
-                and ev.prospect_id == prospect_id
-                and ev.payload.get("gmail_thread_id")
-            ):
-                if self._mailbox_id is not None and ev.payload.get("mailbox_id") != self._mailbox_id:
-                    continue
-                return str(ev.payload.get("gmail_thread_id"))
-        return None
+        if limit < 1:
+            return
+        key = f"reply_cursor:{engagement_id}:{self._mailbox_id or 'local'}"
+        after = self._store.get_kv(key) or ""
+        rows = self._store.pollable_threads(engagement_id, self._mailbox_id, after=after, limit=limit + 1)
+        if not rows and after:
+            rows = self._store.pollable_threads(engagement_id, self._mailbox_id, after="", limit=limit + 1)
+        if after or len(rows) > limit:
+            self._store.set_kv(key, rows[limit - 1][1] if len(rows) > limit else "")
+        yield from rows[:limit]
 
     def _record_bounce(self, *, engagement_id, prospect, snippet, result) -> None:
         """Emit EMAIL_BOUNCED for the sending mailbox so health routing reacts."""
@@ -282,7 +234,7 @@ class GmailReplyDetector:
                 gmail.users()
                 .threads()
                 .get(userId="me", id=thread_id, format="metadata",
-                     metadataHeaders=["From", "Subject", "Message-ID", "Date"])
+                     metadataHeaders=["From", "Subject", "Message-ID", "Date", "Auto-Submitted", "Content-Type"])
                 .execute()
             )
         except Exception as exc:
@@ -302,7 +254,7 @@ class GmailReplyDetector:
         original_body = ""
         for m in messages:
             from_header = _header(m, "From").lower()
-            if self._sender and self._sender in from_header:
+            if self._sender and address(from_header) == self._sender:
                 original_subject = _header(m, "Subject")
                 original_body = m.get("snippet", "")
                 break
@@ -314,70 +266,96 @@ class GmailReplyDetector:
                 continue
 
             from_header = _header(m, "From").lower()
-            if self._sender and self._sender in from_header:
+            if self._sender and address(from_header) == self._sender:
                 # Our own message; skip.
                 continue
 
-            # Deliverability guardian: a bounce/DSN means this mailbox failed to
-            # deliver. Record EMAIL_BOUNCED (keyed to the sending mailbox) so the
-            # health gate routes away from a burning domain, and do NOT treat it
-            # as a prospect reply.
-            subject_header = _header(m, "Subject")
-            if is_bounce_message(from_header, subject_header):
-                self._record_bounce(
-                    engagement_id=engagement_id,
-                    prospect=prospect,
-                    snippet=m.get("snippet", ""),
-                    result=result,
-                )
+            # A mailbox-local provider ID is also the replay key for bounces and auto-replies.
+            origin = self._mailbox_id or f"{engagement_id}:{self._sender}"
+            receipt = hashlib.sha256(f"{origin}:{msg_id}".encode()).hexdigest()
+            if not self._store.claim_receipt(
+                receipt, engagement_id=engagement_id, mailbox_id=self._mailbox_id, thread_id=thread_id,
+                rfc_message_id=_header(m, "Message-ID"), subject=_header(m, "Subject") or original_subject,
+            ):
+                result.duplicates_skipped += 1
                 continue
-
-            # Dedupe — have we already recorded this gmail message id?
-            if self._ops._store.get_reply_by_external_id(msg_id) is not None:
+            # The successful claim already deduplicated this mailbox. Only consider
+            # unlinked historical rows for the same person during an upgrade.
+            existing = self._store.get_reply_by_external_id(
+                msg_id, engagement_id=engagement_id, unlinked_prospect_id=prospect.id,
+            )
+            if existing and address(from_header) == (prospect.email or "").casefold():
+                self._store.finish_receipt(receipt, "reply", existing.id)
                 result.duplicates_skipped += 1
                 continue
 
-            snippet = (m.get("snippet") or "").strip()
-            if not snippet:
+            # The Gmail metadata format does not guarantee a snippet. Only read
+            # the unseen inbound message, never download its attachments.
+            content_type = _header(m, "Content-Type").lower()
+            if not m.get("snippet") or "multipart/report" in content_type:
+                m = gmail.users().messages().get(userId="me", id=msg_id, format="full").execute()
+                if not isinstance(m, dict) or m.get("id") != msg_id:
+                    raise ValueError("Inbound message could not be read. Retry the sync.")
+            snippet = visible_reply(m)
+            delivery = delivery_status(m, prospect.email or "")
+            if delivery:
+                if delivery == "failed":
+                    self._record_bounce(engagement_id=engagement_id, prospect=prospect,
+                                        snippet=prospect.email or "", result=result)
+                    # A failed delivery is not a prospect reply and must not
+                    # trigger an automatic follow-up.
+                    current = self._store.get_prospect(prospect.id)
+                    if current and current.status in {"new", "contacted", "sent"}:
+                        self._store.save_prospect(replace(current, status="bounced",
+                                                          research={**(current.research or {}), "bounced": True}))
+                elif delivery in {"delayed", "transient_failure"}:
+                    self._defer_prospect(prospect.id)
+                else:
+                    self._store.hold_delivery_report(receipt, engagement_id, prospect.id)
+                    result.errors.append("Unmatched delivery report. Review the sending mailbox.")
+                    result.local_decisions += 1
+                    continue
+                self._store.finish_receipt(receipt, delivery)
+                result.local_decisions += 1
                 continue
 
-            # Classify (graceful fallback inside). Prefer concrete Calendar
-            # freebusy slots when the mailbox has Calendar scopes.
-            proposed_slots = _proposed_calendar_slots(self._ops._store, engagement_id)
-            classification = classify_and_draft(
-                snippet=snippet,
-                original_subject=original_subject,
-                original_body=original_body,
-                booking_url=booking_url,
-                proposed_slots=proposed_slots,
-                client=self._gemini,
-            )
+            if not address(from_header) or address(from_header) != (prospect.email or "").casefold():
+                sender_name, sender_address = parseaddr(_header(m, "From"))
+                self._store.save_orphaned_reply(
+                    id="orphan_" + receipt, tenant_id=self._store.get_engagement_tenant_id(engagement_id),
+                    from_email=sender_address, from_name=sender_name, subject=_header(m, "Subject"),
+                    snippet=snippet, external_message_id=msg_id,
+                )
+                self._store.finish_receipt(receipt, "unmatched")
+                result.orphaned += 1
+                continue
+
+            enabled = is_reply_ai_enabled() and bool(self._gemini) and getattr(self._gemini, "has_api_key", True)
+            classification = local_classification(m, snippet, allow_model=enabled)
+            if classification is None:
+                classification = metered_draft(
+                    lambda: classify_and_draft(
+                        snippet=snippet, original_subject=original_subject, original_body=original_body,
+                        booking_url=booking_url, proposed_slots=_proposed_calendar_slots(self._store, engagement_id),
+                        client=self._gemini,
+                    ),
+                    ledger=self._ledger, engagement_id=engagement_id, purpose="reply_classify_and_draft",
+                    key="cost_inbound_" + receipt,
+                )
+                if classification is None:
+                    classification = local_classification(m, snippet, allow_model=False)
+                    result.local_decisions += 1
+            else:
+                result.local_decisions += 1
             if classification.fallback_used:
                 result.fell_back_to_default += 1
-            if classification.estimated_cost_cents > 0:
-                self._ledger.debit(
-                    CostEntry(
-                        id=_new_id("cost_llm"),
-                        engagement_id=engagement_id,
-                        job_id=None,
-                        category="llm",
-                        amount_cents=classification.estimated_cost_cents,
-                        metadata={
-                            "purpose": "reply_classify_and_draft",
-                            "openinference_trace_id": classification.openinference_trace_id,
-                            "cost_basis": classification.cost_basis,
-                            "cost_micro_usd": classification.cost_micro_usd,
-                            "prompt_tokens": classification.prompt_tokens,
-                            "output_tokens": classification.output_tokens,
-                        },
-                    )
-                )
-                result.llm_cost_cents += classification.estimated_cost_cents
+            result.llm_cost_cents += classification.estimated_cost_cents
 
             # Auto-responder handling: don't record as a real reply, just delay.
             if classification.classification == "auto":
                 result.auto_responders += 1
                 self._defer_prospect(prospect.id)
+                self._store.finish_receipt(receipt, "auto")
                 self._events.emit(
                     Event(
                         id=_new_id("ev"),
@@ -401,7 +379,7 @@ class GmailReplyDetector:
                 snippet=snippet,
                 classification=classification.classification,
                 suggested_reply=classification.suggested_reply,
-                external_message_id=msg_id,
+                external_message_id=msg_id, receipt_id=receipt,
             )
             self._events.emit(
                 Event(
@@ -421,37 +399,8 @@ class GmailReplyDetector:
             result.replies_recorded += 1
 
     def _run_reply_action(self, engagement_id: str, reply) -> None:
-        """Execute HITL/autopilot policy after a reply is recorded."""
-        from engine.signals.feature_flags import is_reply_ai_enabled
-
-        if not is_reply_ai_enabled():
-            logger.info(
-                "reply action skipped — AUTOREACH_REPLY_AI_ENABLED=0 engagement=%s reply=%s",
-                engagement_id,
-                getattr(reply, "id", None),
-            )
-            return
-
-        engagement = self._store.get_engagement(engagement_id)
-        mode = "hitl"
-        if engagement and isinstance(getattr(engagement, "metadata", None), dict):
-            mode = str(engagement.metadata.get("reply_mode", "hitl")).lower()
-
-        tenant_id = self._store.get_engagement_tenant_id(engagement_id)
-        send_fn = None
-        if tenant_id:
-            send_fn = build_reply_send_fn(
-                store=self._store,
-                events=self._events,
-                ledger=self._ledger,
-                tenant_id=tenant_id,
-            )
-        executor = ReplyActionExecutor(
-            store=self._store,
-            events=self._events,
-            send_fn=send_fn,
-        )
-        executor.handle(reply, mode=mode)
+        """The hosted pilot never delegates a send decision to the classifier."""
+        ReplyActionExecutor(store=self._store, events=self._events).handle(reply, mode="hitl")
 
     def _defer_prospect(self, prospect_id: str) -> None:
         """Push next_send_after out 5 days for an auto-responder."""
@@ -500,16 +449,20 @@ class TenantMailboxReplyDetector:
         self._gemini = gemini
         self._gmail_build_factory = gmail_build_factory
 
-    def poll(self, engagement_id: str, *, max_prospects: int = 200) -> ReplyDetectionResult:
+    def poll(self, engagement_id: str, *, max_prospects: int = 200,
+             mailbox_id: Optional[str] = None) -> ReplyDetectionResult:
         result = ReplyDetectionResult()
         tenant_id = self._tenant_id_for_engagement(engagement_id)
         if not tenant_id:
             result.errors.append(f"tenant not found for engagement: {engagement_id}")
             return result
 
+        candidates = ([self._store.get_mailbox(mailbox_id)] if mailbox_id
+                      else self._store.list_mailboxes(tenant_id))
         mailboxes = [
-            mailbox for mailbox in self._store.list_mailboxes(tenant_id)
-            if getattr(mailbox, "provider", "gmail") == "gmail"
+            mailbox for mailbox in candidates
+            if mailbox is not None and mailbox.tenant_id == tenant_id
+            and getattr(mailbox, "provider", "gmail") == "gmail"
             and getattr(mailbox, "status", "active") in {"active", "warming"}
         ]
         if not mailboxes:
@@ -550,6 +503,9 @@ class TenantMailboxReplyDetector:
         target.threads_polled += source.threads_polled
         target.replies_recorded += source.replies_recorded
         target.auto_responders += source.auto_responders
+        target.bounces_detected += source.bounces_detected
+        target.orphaned += source.orphaned
+        target.local_decisions += source.local_decisions
         target.duplicates_skipped += source.duplicates_skipped
         target.errors.extend(source.errors)
         target.fell_back_to_default += source.fell_back_to_default
@@ -558,15 +514,6 @@ class TenantMailboxReplyDetector:
 
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
-
-
-def _header(gmail_msg: dict, name: str) -> str:
-    """Pull a header value out of the Gmail metadata-format message dict."""
-    payload = gmail_msg.get("payload") or {}
-    for h in payload.get("headers", []):
-        if str(h.get("name", "")).lower() == name.lower():
-            return str(h.get("value", "") or "")
-    return ""
 
 
 def _new_id(prefix: str) -> str:

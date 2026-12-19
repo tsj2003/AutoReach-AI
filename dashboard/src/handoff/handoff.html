@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; worker-src blob:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Campaign handoff check · Attainly</title>
+  <style>/* checker styles */</style>
+</head>
+<body>
+  <header>
+    <div class="wrap mast">
+      <span class="logo"><svg aria-hidden="true" width="29" height="29" viewBox="0 0 30 30">
+        <path d="M1 26 9 12h5L6 26zm9 0L23 3h6L16 26zm11 0 5-9 4 9z" fill="#dc581a"/>
+      </svg>Attainly</span>
+      <nav id="online" aria-label="Attainly">
+        <a href="/app/">Back to app</a>
+        <a href="./agency.html">Agency pilot</a>
+        <a class="button" href="./handoff.html" download="Attainly-handoff.html">Save offline copy</a>
+      </nav>
+      <span id="offline" hidden>Offline copy</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <p class="tag">Client handoff</p>
+      <h1>What’s missing after the move?</h1>
+      <p>Find missing opt-outs, replies and delivery records before anyone resumes a campaign.</p>
+    </div>
+    <div class="panel">
+      <fieldset class="modes">
+        <legend>Choose a check</legend>
+        <label><input type="radio" name="mode" value="campaign" checked><span>Campaign history</span></label>
+        <label><input type="radio" name="mode" value="lists"><span>Opt-out lists</span></label>
+      </fieldset>
+      <p id="guide"></p>
+      <div id="series" class="row" hidden>
+        <a class="button" href="./agency.html">Check multiple exports</a>
+        <span class="fine">Keep every check in one agency review, starting with the first two exports.</span>
+      </div>
+      <div class="files">
+        <label><span id="first-title">Original campaign export</span>
+          <input type="file" id="original" accept=".json" aria-describedby="formats">
+        </label>
+        <label><span id="second-title">Newer export (optional)</span>
+          <input type="file" id="newer" accept=".json" aria-describedby="formats">
+        </label>
+      </div>
+      <p id="formats" class="fine"></p>
+      <details id="help">
+        <summary>How to prepare your files</summary>
+        <div id="history-guide">
+          <p>Open a campaign in Attainly and choose <strong>Export campaign</strong>. Save a copy before the handoff and another afterwards. Select the older JSON first. Both files must share a campaign ID.</p>
+          <p>One file checks the download and lists pending work. Two files also reveal missing IDs, missing opt-outs, changed addresses and changes to recorded meetings. The comparison covers the records in the files. It cannot discover replies that never reached Attainly.</p>
+        </div>
+        <div id="lists-guide" hidden>
+          <p>Select the original opt-outs and the destination’s opt-outs for the same scope. Choose complete exports without filters. A mailing list of active recipients is unsuitable.</p>
+          <ul>
+            <li>For a plain list, use a single column headed <code>email</code>, <code>Email Address</code> or <code>suppressed_email</code>. Every row counts as blocked.</li>
+            <li>Smartlead Inbox CSV requires <code>Lead Email</code> and <code>Is Unsubscribed</code>. Accepted flags are yes/no, true/false and 1/0. Other columns, including message bodies, are ignored.</li>
+            <li>For lemlist v2 variable CSV, include <code>_id, value, source, createdAt</code> with email addresses only. Handle contact-wide exclusions and other rules separately.</li>
+            <li>Attainly JSON contributes the opt-outs for this campaign only. Include other campaigns and workspace rules in a separate review.</li>
+          </ul>
+          <p>Use UTF-8 and comma separators. Match addresses after trimming and lowercasing. Plus tags and dots are preserved. Unsupported addresses and mixed domain, phone or profile rules stop the check. Reconcile them separately before resuming.</p>
+        </div>
+      </details>
+      <div class="row controls">
+        <div class="row">
+          <button id="run" class="primary" disabled>Check records</button>
+          <button id="clear">Clear files</button>
+        </div>
+        <span class="local">Runs on this device · No uploads or sends</span>
+      </div>
+      <div id="error" role="alert" hidden></div>
+      <p id="progress" role="status"></p>
+      <noscript>Enable JavaScript locally to check your files.</noscript>
+    </div>
+    <section id="results" aria-labelledby="verdict" hidden>
+      <div class="heading">
+        <div>
+          <p class="tag">Reconciliation</p>
+          <h2 id="verdict" tabindex="-1"></h2>
+        </div>
+        <button id="summary">Save summary</button>
+      </div>
+      <p id="caution"></p>
+      <div id="numbers"></div>
+      <div id="queue" class="panel" hidden>
+        <div class="heading">
+          <h3>Review list</h3>
+          <button id="download">Save private review list</button>
+        </div>
+        <div id="groups"></div>
+        <div id="restore" hidden>
+          <p>Keep these addresses blocked. Add missing blocks only to the destination’s suppression list. Preserve every export, including this destination, for a single agency review of the entire correction history.</p>
+          <button id="csv">Save missing opt-outs</button>
+          <p id="manual" hidden>Some addresses need manual review. Use the private list instead.</p>
+        </div>
+        <p class="fine">The private list and opt-out CSV contain sensitive records. The summary contains counts and file fingerprints only. Clearing files leaves saved downloads on your device.</p>
+      </div>
+      <details class="panel" id="evidence">
+        <summary>File details and checksums</summary>
+        <div id="sources"></div>
+      </details>
+      <p class="fine">The checker compares the files you selected. Checksums can detect damage. They cannot prove authorship, complete history, permission to contact anyone or delivery. No records were restored or changed.</p>
+    </section>
+  </main>
+  <script type="text/plain" id="processor">/* checker worker */</script>
+  <script>/* checker view */</script>
+</body>
+</html>

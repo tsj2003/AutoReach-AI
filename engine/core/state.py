@@ -48,6 +48,7 @@ class JobState(str, Enum):
     APPROVED = "approved"
     REJECTED = "rejected"           # terminal
     RUNNING = "running"
+    DELIVERY_UNKNOWN = "delivery_unknown"
     SUCCEEDED = "succeeded"         # terminal
     FAILED = "failed"
     RETRY_SCHEDULED = "retry_scheduled"
@@ -67,7 +68,10 @@ _TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.APPROVED: frozenset({
         JobState.RUNNING,
     }),
+    JobState.DELIVERY_UNKNOWN: frozenset(),
     JobState.RUNNING: frozenset({
+        JobState.DELIVERY_UNKNOWN,
+        JobState.AWAITING_APPROVAL,
         JobState.SUCCEEDED,
         JobState.FAILED,
     }),
@@ -86,6 +90,7 @@ _TRANSITIONS: dict[JobState, frozenset[JobState]] = {
 
 
 TERMINAL_STATES: frozenset[JobState] = frozenset({
+    JobState.DELIVERY_UNKNOWN,
     JobState.SUCCEEDED,
     JobState.REJECTED,
     JobState.DEAD_LETTERED,

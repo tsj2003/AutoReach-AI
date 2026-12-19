@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
 
-from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES
+from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES, normalize_scopes
 
 logger = logging.getLogger(__name__)
 
@@ -341,7 +341,12 @@ def authorized_user_info_from_credentials(
     creds_expiry = getattr(creds, "expiry", None)
     if creds_expiry is not None:
         expiry = creds_expiry.isoformat() if hasattr(creds_expiry, "isoformat") else creds_expiry
-    scopes = list(getattr(creds, "scopes", None) or dumped.get("scopes") or [])
+    # Google can grant only a subset of requested scopes. Preserve that subset
+    # even across a refresh, including an explicitly empty grant.
+    granted = getattr(creds, "granted_scopes", None)
+    scopes = normalize_scopes(
+        granted if granted is not None else getattr(creds, "scopes", None) or dumped.get("scopes")
+    )
     info = {
         "token": token,
         "refresh_token": refresh,
@@ -360,7 +365,10 @@ def authorized_user_info_from_credentials(
     }
     if expiry:
         info["expiry"] = expiry
-    return merge_gmail_token_payload(info, existing)
+    merged = merge_gmail_token_payload(info, existing)
+    if granted is not None:
+        merged["scopes"] = scopes
+    return merged
 
 
 def build_google_credentials(info: dict, *, scopes: Optional[list[str]] = None) -> "object":

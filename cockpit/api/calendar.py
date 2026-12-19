@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import os
 import secrets
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from html import escape
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -25,14 +27,23 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from cockpit.api.deps import get_current_user, get_ops, get_store
-from engine.adapters.gmail_token_store import authorized_user_info_from_credentials
-from engine.adapters.google_scopes import GOOGLE_MAILBOX_SCOPES, has_calendar_scopes, normalize_scopes, relax_oauthlib_token_scope
+from engine.adapters.gmail_token_store import authorized_user_info_from_credentials, gmail_credentials_are_sendable
+from engine.adapters.google_scopes import (
+    GOOGLE_MAILBOX_SCOPES,
+    has_calendar_scopes,
+    has_campaign_scopes,
+    relax_oauthlib_token_scope,
+)
 from engine.auth import CurrentUser
 from engine.auth.mailbox_models import Mailbox
 from engine.services.google_calendar import (
     CalendarApiError,
+    CalendarInputError,
     CalendarNotConnected,
+    CalendarOutcomeUnknown,
+    CalendarSlotUnavailable,
     GoogleCalendarService,
+    parse_calendar_time,
 )
 
 router = APIRouter(prefix="/api/calendar", tags=["calendar"])
@@ -50,8 +61,8 @@ class ConnectStart(BaseModel):
 class BookRequest(BaseModel):
     prospect_email: str
     prospect_name: str | None = None
-    start_iso: str
-    end_iso: str
+    start_iso: str | None = None
+    end_iso: str | None = None
     title: str | None = None
     description: str | None = None
     timezone: str | None = "UTC"
@@ -175,11 +186,8 @@ def connect_start(
         m = store.get_mailbox(target_mailbox_id)
         if not m or m.tenant_id != current_user.tenant_id:
             raise HTTPException(404, "Mailbox not found")
-    else:
-        # Prefer upgrading an existing Gmail mailbox.
-        active = [m for m in store.list_mailboxes(current_user.tenant_id) if m.status != "revoked"]
-        if active:
-            target_mailbox_id = active[0].id
+        if m.provider != "gmail" or m.status != "active":
+            raise HTTPException(409, "Choose an active Gmail mailbox to connect Calendar.")
 
     try:
         from google_auth_oauthlib.flow import Flow  # type: ignore
@@ -260,82 +268,64 @@ def connect_callback(
     )
     # google-auth-oauthlib may raise ScopeChangeError when scopes expand; allow it.
     relax_oauthlib_token_scope()
-    flow.fetch_token(code=code)
-    creds = flow.credentials
+    try:
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+    except Exception as exc:
+        raise HTTPException(502, "Google did not complete Calendar authorization. Reconnect and try again.") from exc
 
-    email = _discover_email(creds) or "unknown@gmail.com"
+    email = (_discover_email(creds) or "").strip().lower()
+    if not email:
+        raise HTTPException(502, "Google did not confirm an account email. No mailbox was changed.")
     mailbox_id = ctx.get("mailbox_id")
-    existing_for_merge = store.get_mailbox(mailbox_id) if mailbox_id else None
-    existing_info = dict(existing_for_merge.credentials_json or {}) if existing_for_merge else None
+    if mailbox_id:
+        existing = store.get_mailbox(mailbox_id)
+        if not existing or existing.tenant_id != ctx["tenant_id"]:
+            raise HTTPException(404, "Mailbox not found")
+        if existing.email_address.strip().lower() != email:
+            raise HTTPException(409, "Choose the same Google account as the selected Gmail mailbox.")
+    else:
+        existing = next(
+            (m for m in store.list_mailboxes(ctx["tenant_id"]) if m.email_address.strip().lower() == email),
+            None,
+        )
+    if existing and (existing.provider != "gmail" or existing.status != "active"):
+        raise HTTPException(409, "Choose an active Gmail mailbox. Calendar cannot resume a paused mailbox.")
+    existing_info = dict(existing.credentials_json or {}) if existing else None
     info = authorized_user_info_from_credentials(
         creds,
         fallback_client_id=ctx["client_id"],
         fallback_client_secret=ctx["client_secret"],
         existing=existing_info,
     )
-    info["scopes"] = normalize_scopes(
-        list(getattr(creds, "scopes", None) or info.get("scopes") or GOOGLE_MAILBOX_SCOPES)
-    )
     if not has_calendar_scopes(info.get("scopes")):
-        # Persist anyway but surface that Calendar was not granted.
-        pass
+        raise HTTPException(400, "Calendar access requires both events and availability. Reconnect and grant both.")
+
+    if not has_campaign_scopes(info.get("scopes")) or not gmail_credentials_are_sendable(info)[0]:
+        raise HTTPException(400, "Reconnect Gmail with the permissions needed to send and read replies.")
 
     now = datetime.now(timezone.utc)
-    existing = existing_for_merge if existing_for_merge and existing_for_merge.tenant_id == ctx["tenant_id"] else None
-    if existing and existing.tenant_id == ctx["tenant_id"]:
-        store.update_mailbox_credentials(existing.id, credentials_json=dict(info))
-        # Refresh oauth client fields if provided.
-        store.save_mailbox(
-            Mailbox(
-                id=existing.id,
-                tenant_id=existing.tenant_id,
-                user_id=existing.user_id or ctx["user_id"],
-                provider=existing.provider,
-                email_address=email or existing.email_address,
-                display_name=existing.display_name or email,
-                credentials_json=dict(info),
-                oauth_client_id=ctx["client_id"],
-                oauth_client_secret=ctx["client_secret"],
-                max_emails_per_day=existing.max_emails_per_day,
-                emails_sent_today=existing.emails_sent_today,
-                last_send_reset=existing.last_send_reset,
-                warmup_day=existing.warmup_day,
-                status="active",
-                reputation_score=existing.reputation_score,
-                last_error=None,
-                created_at=existing.created_at,
-                updated_at=now,
-            )
-        )
-        connected_email = email or existing.email_address
-    else:
-        mailbox = Mailbox(
-            id=_new_id("mbx"),
-            tenant_id=ctx["tenant_id"],
-            user_id=ctx["user_id"],
-            provider="gmail",
-            email_address=email,
-            display_name=email,
-            credentials_json=dict(info),
-            oauth_client_id=ctx["client_id"],
-            oauth_client_secret=ctx["client_secret"],
-            status="active",
-            created_at=now,
-            updated_at=now,
-        )
-        store.save_mailbox(mailbox)
-        connected_email = email
+    account = existing or Mailbox(
+        id=_new_id("mbx"), tenant_id=ctx["tenant_id"], user_id=ctx["user_id"],
+        provider="gmail", email_address=email, display_name=email, created_at=now,
+    )
+    store.save_mailbox(replace(
+        account,
+        credentials_json=dict(info),
+        oauth_client_id=ctx["client_id"],
+        oauth_client_secret=ctx["client_secret"],
+        last_error=None,
+        updated_at=now,
+    ))
 
     pending.pop(state, None)
     request.session["calendar_oauth_pending"] = pending
 
-    cal_ok = has_calendar_scopes(info.get("scopes"))
     return HTMLResponse(
         f"""<html><body style="font-family:monospace;padding:24px;background:#0f1115;color:#e6e9f0">
-        <h3>{"✅" if cal_ok else "⚠"} Google Calendar {"connected" if cal_ok else "connected without Calendar scope"}: {connected_email}</h3>
-        <p>Scopes: {", ".join(info.get("scopes") or [])}</p>
-        <p>Enable the Google Calendar API in Cloud Console and re-consent if booking fails.</p>
-        <a href="/app/integrations" style="color:#FA651E">← Back to Attainly Integrations</a>
+        <h3>Google Calendar connected for {escape(email)}</h3>
+        <p>You can now review availability before inviting a prospect.</p>
+        <a href="/app/campaigns" style="color:#FA651E">Back to campaigns</a>
         </body></html>"""
     )
 
@@ -360,6 +350,8 @@ def freebusy(
             max_slots=max_slots,
             timezone_name=timezone,
         )
+    except CalendarInputError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except CalendarNotConnected as exc:
         raise HTTPException(409, str(exc)) from exc
     except CalendarApiError as exc:
@@ -368,6 +360,7 @@ def freebusy(
     return {
         "connected": True,
         "email": status.get("email"),
+        "mailbox_id": status.get("mailbox_id"),
         "timezone": timezone,
         "slot_minutes": slot_minutes,
         "slots": [s.to_dict() for s in slots],
@@ -381,86 +374,135 @@ def book(
     store=Depends(get_store),
     ops=Depends(get_ops),
 ):
-    svc = GoogleCalendarService(
-        store=store,
-        tenant_id=current_user.tenant_id,
-        mailbox_id=body.mailbox_id,
-    )
+    if not body.start_iso or not body.end_iso:
+        raise HTTPException(400, "Choose a start and end time.")
+    return submit_booking(body, tenant_id=current_user.tenant_id, store=store, ops=ops)
+
+
+def submit_booking(body: BookRequest, *, tenant_id: str, store, ops):
+    """Share one reservation and persistence path across the Calendar and Inbox APIs."""
+    if bool(body.campaign_id) != bool(body.prospect_id) or (body.reply_id and not body.prospect_id):
+        raise HTTPException(400, "A linked booking requires both campaign_id and prospect_id.")
+    if body.campaign_id and not store.get_engagement(body.campaign_id, tenant_id=tenant_id):
+        raise HTTPException(404, "Campaign not found")
+    if body.prospect_id and not store.claim_booking(body.prospect_id, body.reply_id or ""):
+        raise HTTPException(409, "Booking in progress or awaiting confirmation. Check Calendar before retrying.")
+
+    # A failed lookup or explicit rejection can be retried. After an ambiguous
+    # write, keep the durable claim until an operator reconciles the event.
+    release = True
     try:
+        prospect = None
+        mailbox_id = body.mailbox_id
+        if body.prospect_id:
+            # This read must follow the claim. A prior request may have finished
+            # between our caller's read and its attempt to acquire the claim.
+            prospect = store.get_prospect(body.prospect_id)
+            if not prospect or prospect.engagement_id != body.campaign_id:
+                raise HTTPException(404, "Campaign prospect not found")
+            if not prospect.email or prospect.email.strip().casefold() != body.prospect_email.strip().casefold():
+                raise HTTPException(400, "The invitation must match the selected prospect's email.")
+            if body.reply_id:
+                reply = store.get_reply(body.reply_id)
+                if not reply or reply.engagement_id != body.campaign_id or reply.prospect_id != prospect.id:
+                    raise HTTPException(404, "Prospect reply not found")
+                if reply.status == "discarded" or reply.classification.lower() not in {
+                    "interested", "positive", "meeting_request", "hot",
+                }:
+                    raise HTTPException(400, "Choose a reply with confirmed meeting interest.")
+                if not mailbox_id:
+                    mailbox_id = (store.reply_origin(reply.id) or {}).get("mailbox_id")
+            raw = prospect.raw or {}
+            if raw.get("gcal_event_id"):
+                recorded = store.get_meeting(raw["meeting_id"]) if raw.get("meeting_id") else None
+                if (not recorded or recorded.engagement_id != prospect.engagement_id
+                        or recorded.prospect_id != prospect.id or recorded.status == "cancelled"):
+                    raise HTTPException(409, "Existing Calendar details need review. Check the event before booking.")
+                return {
+                    "ok": True, "already_booked": True,
+                    "meeting_id": raw.get("meeting_id"),
+                    "gcal_event_id": raw["gcal_event_id"],
+                    "event_id": raw["gcal_event_id"],
+                    "meet_link": raw.get("meet_link"),
+                    "gcal_html_link": raw.get("gcal_html_link"),
+                    "html_link": raw.get("gcal_html_link"),
+                    "meeting_booked_at": raw.get("meeting_booked_at"),
+                    "start_iso": raw.get("meeting_start_iso"),
+                    "end_iso": raw.get("meeting_end_iso"),
+                }
+            if prospect.status in {"unsubscribed", "bounced", "dead"} or store.address_suppressed(
+                prospect.engagement_id, prospect.email
+            ):
+                raise HTTPException(409, "This contact is suppressed. No invitation was created.")
+
+        svc = GoogleCalendarService(store=store, tenant_id=tenant_id, mailbox_id=mailbox_id)
+        tz = body.timezone or "UTC"
+        start, end = body.start_iso, body.end_iso
+        if not start:
+            if end:
+                raise HTTPException(400, "A meeting end time requires a start time.")
+            slots = svc.list_free_slots(days=7, slot_minutes=30, max_slots=1, timezone_name=tz)
+            if not slots:
+                raise HTTPException(409, "No open Calendar slots in the next 7 days.")
+            start, end = slots[0].start, slots[0].end
+        elif not end:
+            start = parse_calendar_time(start, default_tz=tz)
+            end = start + timedelta(minutes=30)
+
         booked = svc.book_event(
             prospect_email=body.prospect_email,
             prospect_name=body.prospect_name or "",
-            start_iso=body.start_iso,
-            end_iso=body.end_iso,
+            start_iso=start,
+            end_iso=end,
             title=body.title or "",
             description=body.description or "",
-            timezone_name=body.timezone or "UTC",
+            timezone_name=tz,
             create_meet=body.create_meet,
         )
-    except CalendarNotConnected as exc:
+        release = False
+        result = {
+            "ok": True,
+            "meeting_id": None,
+            "gcal_event_id": booked.event_id,
+            "gcal_html_link": booked.html_link,
+            **booked.to_dict(),
+        }
+        if prospect:
+            try:
+                meeting = ops.book_meeting(
+                    engagement_id=prospect.engagement_id,
+                    prospect_id=prospect.id,
+                    scheduled_for=parse_calendar_time(booked.start_iso),
+                    reply_id=body.reply_id,
+                    notes=f"gcal_event_id={booked.event_id}; meet_link={booked.meet_link}; html_link={booked.html_link}",
+                )
+                metadata = {
+                    "meeting_id": meeting.id,
+                    "meeting_booked_at": meeting.booked_at.isoformat(),
+                    "meeting_start_iso": booked.start_iso,
+                    "meeting_end_iso": booked.end_iso,
+                    "gcal_event_id": booked.event_id,
+                    "gcal_html_link": booked.html_link,
+                    "meet_link": booked.meet_link,
+                }
+                latest = store.get_prospect(prospect.id)
+                store.save_prospect(replace(latest, raw={**(latest.raw or {}), **metadata}))
+                result.update(metadata)
+            except Exception as exc:
+                raise CalendarOutcomeUnknown(
+                    f"Google created event {booked.event_id}, but local recording failed. Check Calendar before retrying."
+                ) from exc
+        release = True
+        return result
+    except CalendarInputError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (CalendarNotConnected, CalendarSlotUnavailable) as exc:
         raise HTTPException(409, str(exc)) from exc
+    except CalendarOutcomeUnknown as exc:
+        release = False
+        raise HTTPException(502, str(exc)) from exc
     except CalendarApiError as exc:
         raise HTTPException(502, str(exc)) from exc
-
-    meeting_id = None
-    if body.campaign_id and body.prospect_id:
-        if not store.get_engagement(body.campaign_id, tenant_id=current_user.tenant_id):
-            raise HTTPException(404, "Campaign not found")
-        start = datetime.fromisoformat(
-            body.start_iso.replace("Z", "+00:00")
-            if body.start_iso.endswith("Z")
-            else body.start_iso
-        )
-        notes = (
-            f"gcal_event_id={booked.event_id}; meet_link={booked.meet_link}; "
-            f"html_link={booked.html_link}"
-        )
-        meeting = ops.book_meeting(
-            engagement_id=body.campaign_id,
-            prospect_id=body.prospect_id,
-            scheduled_for=start,
-            reply_id=body.reply_id,
-            notes=notes,
-        )
-        meeting_id = meeting.id
-        _persist_meeting_meta(
-            store,
-            prospect_id=body.prospect_id,
-            event=booked,
-        )
-
-    payload = booked.to_dict()
-    return {
-        "ok": True,
-        "meeting_id": meeting_id,
-        "gcal_event_id": payload.get("event_id"),
-        "gcal_html_link": payload.get("html_link"),
-        **payload,
-    }
-
-
-def _persist_meeting_meta(store, *, prospect_id: str, event) -> None:
-    from engine.core.types import Prospect
-
-    p = store.get_prospect(prospect_id)
-    if p is None:
-        return
-    raw = dict(p.raw or {})
-    raw["meeting_booked_at"] = datetime.now(timezone.utc).isoformat()
-    raw["gcal_event_id"] = event.event_id
-    raw["meet_link"] = event.meet_link
-    raw["gcal_html_link"] = event.html_link
-    store.save_prospect(
-        Prospect(
-            id=p.id,
-            engagement_id=p.engagement_id,
-            email=p.email,
-            full_name=p.full_name,
-            company=p.company,
-            title=p.title,
-            raw=raw,
-            research=p.research,
-            status="booked",
-            created_at=p.created_at,
-        )
-    )
+    finally:
+        if release and body.prospect_id:
+            store.release_booking(body.prospect_id)

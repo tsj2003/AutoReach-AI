@@ -15,6 +15,7 @@ same EngineRuntime methods the inline path uses. No logic duplication.
 
 Beat schedule:
     * engine.tick_all_active     every 60s — plan + execute due jobs
+    * engine.schedule_reply_polls every 60s — opt-in, per-mailbox five minute cooldown
     * engine.reset_daily_caps    daily   — reset mailbox send counters
     * engine.warmup_tick_all     daily   — advance mailbox warmup ramps
 """
@@ -61,6 +62,7 @@ celery_app.conf.update(
     task_routes={
         "engine.tick_engagement": {"queue": "engine"},
         "engine.poll_replies": {"queue": "engine"},
+        "engine.schedule_reply_polls": {"queue": "engine"},
         "engine.intent_ingest_campaign": {"queue": "engine"},
         "engine.discover_campaign_people": {"queue": "engine"},
         "engine.tasks.dispatch_agent_task": {"queue": "standard-agents"},
@@ -73,6 +75,11 @@ celery_app.conf.update(
         "tick-all-active": {
             "task": "engine.tick_all_active",
             "schedule": 60.0,
+        },
+        "schedule-reply-polls": {
+            "task": "engine.schedule_reply_polls",
+            "schedule": 60.0,
+            "options": {"expires": 55},
         },
         "reset-daily-caps": {
             "task": "engine.reset_daily_caps",
@@ -123,12 +130,16 @@ def _build_runtime():
         else:
             email_adapter = ConsoleEmailAdapter()
 
+    from engine.llm import build_llm_client
+    model = build_llm_client()
+    runner = OutboundAgentV1(gemini=model if model.has_api_key else None, ledger=ledger)
     runtime = EngineRuntime(
         store=store, events=events, ledger=ledger,
         adapters=AdapterRegistry([linkedin_adapter, email_adapter]),
-        agent_runners={OutboundAgentV1.runner_kind: OutboundAgentV1()},
+        agent_runners={OutboundAgentV1.runner_kind: runner},
         # Multi-tenant worker: unscoped sweeps must be explicit (allow_all_tenants).
         require_tenant_scope=True,
+        require_email_approval=True,
     )
     return runtime, store, events, ledger
 
@@ -136,6 +147,9 @@ def _build_runtime():
 @celery_app.task(name="engine.tick_engagement", bind=True, max_retries=3, default_retry_delay=60)
 def tick_engagement(self, engagement_id: str):
     """Run one plan+execute tick for a single engagement."""
+    from engine.signals.feature_flags import is_engine_paused
+    if is_engine_paused():
+        return {"planned": 0, "executed": 0, "paused": True}
     runtime, *_ = _build_runtime()
     try:
         return runtime.tick(engagement_id=engagement_id)
@@ -144,14 +158,45 @@ def tick_engagement(self, engagement_id: str):
         raise self.retry(exc=exc)
 
 
+def _scheduled_sync_enabled() -> bool:
+    return all(os.getenv(key, "").strip().lower() in {"true", "1", "on", "yes"}
+               for key in ("AUTOREACH_REPLY_SYNC_ENABLED", "AUTOREACH_RUNTIME_SMART_DISPATCH"))
+
+
+@celery_app.task(name="engine.schedule_reply_polls")
+def schedule_reply_polls():
+    """Only opt-in deployments queue background reads of connected Gmail threads."""
+    from engine.signals.feature_flags import is_engine_paused
+    if is_engine_paused() or not _scheduled_sync_enabled():
+        return {"queued": 0, "skipped": "paused or automatic sync disabled"}
+    _, store, *_ = _build_runtime()
+    queued = 0
+    for campaign_id, mailbox_id in store.claim_reply_polls(limit=5):
+        poll_replies.apply_async(args=(campaign_id,), kwargs={"mailbox_id": mailbox_id}, expires=240)
+        queued += 1
+    return {"queued": queued}
+
+
 @celery_app.task(name="engine.poll_replies", bind=True)
-def poll_replies(self, engagement_id: str):
+def poll_replies(self, engagement_id: str, *, mailbox_id: str | None = None):
     """Run a Gmail reply-detection pass for an engagement."""
-    from engine.llm import GeminiClient
-    from engine.adapters.gmail_token_store import JsonFileTokenStore
+    from engine.llm import build_llm_client
+    from engine.signals.feature_flags import is_engine_paused
+    from engine.adapters.gmail_token_store import JsonFileTokenStore, gmail_credentials_are_sendable
+    from engine.adapters.google_scopes import has_campaign_scopes
     from engine.services import GmailReplyDetector, TenantMailboxReplyDetector
 
-    runtime, store, events, ledger = _build_runtime()
+    if is_engine_paused() or (mailbox_id and not _scheduled_sync_enabled()):
+        return {"skipped": "paused or automatic sync disabled"}
+    _, store, events, ledger = _build_runtime()
+    if mailbox_id:
+        mailbox = store.get_mailbox(mailbox_id)
+        details = (mailbox.credentials_json or {}) if mailbox else {}
+        campaign = store.get_engagement(engagement_id, tenant_id=mailbox.tenant_id) if mailbox else None
+        if (not campaign or campaign.status != "active" or mailbox.provider != "gmail"
+                or mailbox.status not in {"active", "warming"} or not has_campaign_scopes(details.get("scopes"))
+                or not gmail_credentials_are_sendable(details)[0]):
+            return {"skipped": "campaign or mailbox needs attention"}
     from engine.services import OperationsService
     ops = OperationsService(store=store, events=events)
 
@@ -161,8 +206,12 @@ def poll_replies(self, engagement_id: str):
             events=events,
             ledger=ledger,
             ops=ops,
-            gemini=GeminiClient(),
+            gemini=build_llm_client(),
         )
+        if mailbox_id:
+            result = detector.poll(engagement_id, mailbox_id=mailbox_id, max_prospects=10)
+            return {"replies_recorded": result.replies_recorded, "scanned": result.prospects_scanned,
+                    "errors": len(result.errors), "token_invalid": result.token_invalid}
         result = detector.poll(engagement_id)
         return {"replies_recorded": result.replies_recorded, "scanned": result.prospects_scanned}
 
@@ -174,7 +223,7 @@ def poll_replies(self, engagement_id: str):
     detector = GmailReplyDetector(
         store=store, events=events, ledger=ledger, ops=ops,
         token_store=JsonFileTokenStore(token_path=token_path),
-        sender_email=sender, gemini=GeminiClient(),
+        sender_email=sender, gemini=build_llm_client(),
     )
     result = detector.poll(engagement_id)
     return {"replies_recorded": result.replies_recorded, "scanned": result.prospects_scanned}
@@ -252,26 +301,8 @@ def tick_all_active():
 @celery_app.task(name="engine.reset_daily_caps")
 def reset_daily_caps():
     """Beat task: reset per-mailbox daily send counters across all tenants."""
-    from engine.auth.mailbox_models import Mailbox
-    from datetime import datetime, timezone
-
     _, store, _, _ = _build_runtime()
-    count = 0
-    for mb in store.list_all_mailboxes():
-        if mb.emails_sent_today != 0:
-            store.save_mailbox(Mailbox(
-                id=mb.id, tenant_id=mb.tenant_id, user_id=mb.user_id,
-                provider=mb.provider, email_address=mb.email_address,
-                display_name=mb.display_name, credentials_json=mb.credentials_json,
-                oauth_client_id=mb.oauth_client_id, oauth_client_secret=mb.oauth_client_secret,
-                max_emails_per_day=mb.max_emails_per_day, emails_sent_today=0,
-                last_send_reset=datetime.now(timezone.utc), warmup_day=mb.warmup_day,
-                status=mb.status, reputation_score=mb.reputation_score,
-                last_error=mb.last_error, created_at=mb.created_at,
-                updated_at=datetime.now(timezone.utc),
-            ))
-            count += 1
-    return {"reset": count}
+    return {"reset": store.reset_daily_mailbox_counts()}
 
 
 @celery_app.task(name="engine.warmup_tick_all")

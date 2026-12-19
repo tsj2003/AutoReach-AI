@@ -158,14 +158,19 @@ class ProductionReadiness:
         )
 
     def _gemini_check(self) -> ReadinessCheck:
-        return self._check(
-            key="gemini_api_key",
-            label="Gemini AI key",
-            required=True,
-            env_vars=["GEMINI_API_KEY"],
-            ok=bool(self._get("GEMINI_API_KEY")),
-            ok_detail="Gemini API key is configured.",
-            fail_detail="Set GEMINI_API_KEY for classification and personalization.",
+        azure = (self._get("AZURE_API_KEY") or self._get("AZURE_OPENAI_API_KEY"))
+        openai = self._get("OPENAI_API_KEY")
+        available = openai or (azure and self._get("AZURE_OPENAI_ENDPOINT")) or (
+            self._get("GEMINI_API_KEY") and not azure
+        )
+        return self._optional(
+            key="model_configuration",
+            label="Optional AI drafts",
+            env_vars=["GEMINI_API_KEY", "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_API_KEY",
+                      "AZURE_OPENAI_ENDPOINT"],
+            ok=bool(available),
+            ok_detail="A model is configured. Provider access and quality are untested.",
+            warn_detail="Templates and local reply rules are available. Write replies manually without a model.",
         )
 
     def _google_oauth_check(self) -> ReadinessCheck:
@@ -223,14 +228,13 @@ class ProductionReadiness:
         )
 
     def _calcom_check(self) -> ReadinessCheck:
-        return self._check(
+        return self._optional(
             key="calcom_webhook_secret",
-            label="Cal.com webhook secret",
-            required=True,
+            label="Cal.com booking imports",
             env_vars=["CALCOM_WEBHOOK_SECRET"],
             ok=bool(self._get("CALCOM_WEBHOOK_SECRET")),
-            ok_detail="Cal.com webhook signing secret is configured.",
-            fail_detail="Set CALCOM_WEBHOOK_SECRET so public booking webhooks are authenticated.",
+            ok_detail="Cal.com webhook signing is configured.",
+            warn_detail="Cal.com imports are disabled in production. Record meetings manually or connect Calendar.",
         )
 
     def _sentry_check(self) -> ReadinessCheck:

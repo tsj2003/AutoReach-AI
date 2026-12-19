@@ -5,17 +5,7 @@ import { useAuth } from "../contexts/AuthContext.jsx";
 
 const GSI_SRC = "https://accounts.google.com/gsi/client";
 
-/**
- * Renders Google + Microsoft sign-in buttons, GetResponse-style.
- *
- * Google is fully wired through Google Identity Services when the server
- * reports a configured client ID (GET /api/auth/social-config). If Google
- * isn't configured, the whole block hides so we never show a dead button.
- *
- * Microsoft is shown as "coming soon" (disabled) for visual parity — we don't
- * fake a flow that doesn't exist.
- */
-export default function SocialAuth({ onError }) {
+export default function SocialAuth({ onError, target = "/" }) {
   const { googleLogin } = useAuth();
   const nav = useNavigate();
   const btnRef = useRef(null);
@@ -44,7 +34,7 @@ export default function SocialAuth({ onError }) {
           setBusy(true);
           try {
             await googleLogin(resp.credential);
-            nav("/");
+            nav(target, { replace: true });
           } catch (e) {
             onError?.(e.message || "Google sign-in failed");
           } finally {
@@ -55,7 +45,7 @@ export default function SocialAuth({ onError }) {
       window.google.accounts.id.renderButton(btnRef.current, {
         theme: "outline",
         size: "large",
-        width: 320,
+        width: Math.min(320, btnRef.current.parentElement.clientWidth),
         text: "continue_with",
         shape: "pill",
       });
@@ -73,9 +63,14 @@ export default function SocialAuth({ onError }) {
       script.defer = true;
       document.head.appendChild(script);
     }
+    const unavailable = () => onError?.("Google sign-in is unavailable. You can continue with email.");
     script.addEventListener("load", render);
-    return () => script.removeEventListener("load", render);
-  }, [config, googleLogin, nav, onError]);
+    script.addEventListener("error", unavailable);
+    return () => {
+      script.removeEventListener("load", render);
+      script.removeEventListener("error", unavailable);
+    };
+  }, [config, googleLogin, nav, onError, target]);
 
   if (!config?.google_enabled) return null;
 
@@ -84,12 +79,6 @@ export default function SocialAuth({ onError }) {
       <div className="social-divider"><span>or continue with</span></div>
       <div className="social-btns">
         <div ref={btnRef} className={busy ? "social-google busy" : "social-google"} />
-        <button type="button" className="social-btn social-ms" disabled title="Coming soon">
-          <span className="social-ms-mark" aria-hidden>
-            <span /><span /><span /><span />
-          </span>
-          Microsoft <em>soon</em>
-        </button>
       </div>
     </div>
   );
